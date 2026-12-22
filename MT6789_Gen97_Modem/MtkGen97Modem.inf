@@ -1,0 +1,72 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; Windows 11 ARM64 MbbCx 1.0 + NetAdapterCx 2.3 INF
+; (MediaTek MT6789 Gen97 MD1 Integrated LTE Modem & Dual-SIM, ACPI\SANI0009).
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Net
+ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = MtkGen97Modem.cat
+DriverVer   = 12/21/2026,0.1.0.43
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+MtkGen97Modem.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64.10.0...22000
+
+[Standard.NTARM64.10.0...22000]
+%DeviceDesc% = MtkGen97Modem_Device.NTARM64, ACPI\SANI0009
+
+[MtkGen97Modem_Device.NTARM64]
+Characteristics     = 0x84
+*IfType             = 243
+*MediaType          = 9
+*PhysicalMediaType  = 8
+BusType             = 15
+*IfConnectorPresent = 1
+*ConnectionType     = 1
+*DirectionType      = 0
+*AccessType         = 2
+*HardwareLoopback   = 0
+CopyFiles           = MtkGen97Modem_CopyFiles
+AddReg              = MtkGen97Modem_Ndi.AddReg
+
+[MtkGen97Modem_CopyFiles]
+MtkGen97Modem.sys
+
+[MtkGen97Modem_Ndi.AddReg]
+HKR, Ndi,            Service,    0, "MtkGen97Modem"
+HKR, Ndi\Interfaces, UpperRange, 0, "flpp4, flpp6"
+HKR, Ndi\Interfaces, LowerRange, 0, "ppip"
+HKR, ,               *EnableDhcp, 0, "0"
+
+[MtkGen97Modem_Device.NTARM64.Services]
+AddService = MtkGen97Modem, 0x00000002, MtkGen97Modem_Service_Inst
+
+[MtkGen97Modem_Service_Inst]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\MtkGen97Modem.sys
+
+[MtkGen97Modem_Device.NTARM64.Wdf]
+KmdfService = MtkGen97Modem, MtkGen97Modem_wdfsect
+
+[MtkGen97Modem_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ManufacturerName = "RennsProject"
+DiskName         = "MediaTek MT6789 Gen97 LTE Modem Driver Package"
+DeviceDesc       = "MediaTek MT6789 Gen97 Integrated LTE Modem (MbbCx)"
+ServiceDesc      = "MediaTek MT6789 Gen97 Integrated LTE Modem Driver"

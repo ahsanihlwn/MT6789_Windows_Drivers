@@ -1,0 +1,55 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; Windows 11 ARM64 KMDF 1.33 + UCX 1.6 USB2 OTG Host Controller INF
+; (MediaTek MT6789 MUSB20 + Generic T-PHY v2, ACPI\SANI000A).
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = USB
+ClassGuid   = {36fc9e60-c465-11cf-8056-444553540000}
+Provider    = %ManufacturerName%
+CatalogFile = MtkMusb20Host.cat
+DriverVer   = 12/21/2026,0.1.0.11
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+MtkMusb20Host.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64.10.0...22000
+
+[Standard.NTARM64.10.0...22000]
+%DeviceDesc% = MtkMusb20Host_Device.NTARM64, ACPI\SANI000A
+
+[MtkMusb20Host_Device.NTARM64]
+CopyFiles = MtkMusb20Host_CopyFiles
+
+[MtkMusb20Host_CopyFiles]
+MtkMusb20Host.sys
+
+[MtkMusb20Host_Device.NTARM64.Services]
+AddService = MtkMusb20Host, 0x00000002, MtkMusb20Host_Service_Inst
+
+[MtkMusb20Host_Service_Inst]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\MtkMusb20Host.sys
+
+[MtkMusb20Host_Device.NTARM64.Wdf]
+KmdfService = MtkMusb20Host, MtkMusb20Host_wdfsect
+
+[MtkMusb20Host_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ManufacturerName = "RennsProject"
+DiskName         = "MediaTek MT6789 MUSB20 Host Controller Driver Package"
+DeviceDesc       = "MediaTek MT6789 MUSB20 USB2 OTG Host Controller (UCX)"
+ServiceDesc      = "MediaTek MT6789 MUSB20 USB2 OTG Host Controller Driver"

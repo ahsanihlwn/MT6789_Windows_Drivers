@@ -1,0 +1,46 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = SCSIAdapter
+ClassGuid   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider    = %Provider%
+DriverVer   = 12/20/2026,0.0.0.61
+CatalogFile = MtkUfshciDisk.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NTarm64
+
+[Models.NTarm64]
+%Device% = Install,MTKUFSHCI\USERDATAWRITABLE
+
+[DestinationDirs]
+Files = 12
+
+[SourceDisksNames]
+1 = %Disk%,,,
+
+[SourceDisksFiles]
+MtkUfshciDisk.sys = 1
+
+[Files]
+MtkUfshciDisk.sys
+
+[Install.NT]
+CopyFiles = Files
+
+[Install.NT.Services]
+AddService = MtkUfshciDisk,2,Service
+
+[Service]
+DisplayName    = %Device%
+ServiceType    = 1
+StartType      = 0
+ErrorControl   = 3
+LoadOrderGroup = "SCSI Miniport"
+ServiceBinary  = %12%\MtkUfshciDisk.sys
+
+[Strings]
+Provider = "RennsProject"
+Device   = "MediaTek MT6789 UFSHCI Bounded Storage Miniport"
+Disk     = "MediaTek MT6789 UFSHCI Storage Driver Package"

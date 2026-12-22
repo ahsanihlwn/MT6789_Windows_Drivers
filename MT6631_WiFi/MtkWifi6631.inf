@@ -1,0 +1,72 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; Windows 11 ARM64 WiFiCx 1.0 + NetAdapterCx 2.3 INF for MediaTek MT6789/MT6631
+; Wi-Fi Gen4m AXI HIF (ACPI\SANI0007, \_SB.WIF0).
+; Authored & maintained by RennsProject.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Net
+ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = mtkwifi6631.cat
+DriverVer   = 12/13/2026,0.1.0.38
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+MtkWifi6631.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64.10.0...22000
+
+[Standard.NTARM64.10.0...22000]
+%DeviceDesc% = MtkWifi6631_Device.NTARM64, ACPI\SANI0007
+
+[MtkWifi6631_Device.NTARM64]
+Characteristics    = 0x84    ; NCF_PHYSICAL | NCF_HAS_UI
+*IfType            = 71      ; IF_TYPE_IEEE80211
+*MediaType         = 16      ; NdisMediumNative802_11
+*PhysicalMediaType = 9       ; NdisPhysicalMediumNative802_11
+BusType            = 15      ; PNPBus
+*IfConnectorPresent = 1
+*ConnectionType     = 1      ; NET_IF_CONNECTION_DEDICATED
+*DirectionType      = 0      ; NET_IF_DIRECTION_SENDRECEIVE
+*AccessType         = 2      ; NET_IF_ACCESS_BROADCAST
+*HardwareLoopback   = 0
+CopyFiles          = MtkWifi6631_CopyFiles
+AddReg             = MtkWifi6631_Ndi.AddReg
+
+[MtkWifi6631_CopyFiles]
+MtkWifi6631.sys
+
+[MtkWifi6631_Ndi.AddReg]
+HKR, Ndi,            Service,    0, "MtkWifi6631"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "wlan,ethernet,vwifi"
+
+[MtkWifi6631_Device.NTARM64.Services]
+AddService = MtkWifi6631, 0x00000002, MtkWifi6631_Service_Inst
+
+[MtkWifi6631_Service_Inst]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\MtkWifi6631.sys
+
+[MtkWifi6631_Device.NTARM64.Wdf]
+KmdfService = MtkWifi6631, MtkWifi6631_wdfsect
+
+[MtkWifi6631_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ManufacturerName = "RennsProject"
+DiskName         = "MediaTek MT6789/MT6631 Wi-Fi Driver Installation Disk"
+DeviceDesc       = "MediaTek MT6789/MT6631 Wi-Fi Adapter"
+ServiceDesc      = "MediaTek MT6789/MT6631 Wi-Fi Driver"

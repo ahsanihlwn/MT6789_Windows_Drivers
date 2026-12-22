@@ -1,0 +1,69 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; RennsDisplay — Windows 11 ARM64 UMDF 2.33 + IddCx 1.10
+; Zero-App Plug-and-Play USB 2.0 External Display Driver (RennsProtocol v1)
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+ClassVer    = 2.0
+Provider    = %ManufacturerName%
+CatalogFile = RennsDisplay.cat
+DriverVer   = 12/21/2026,0.1.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+UMDriverCopy = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+RennsDisplay.dll = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64.10.0...22000
+
+[Standard.NTARM64.10.0...22000]
+%DeviceName% = RennsDisplay_Install, Root\RennsDisplay
+
+[RennsDisplay_Install.NT]
+CopyFiles = UMDriverCopy
+Include   = wudfrd.inf
+Needs     = WUDFRD.NT
+
+[RennsDisplay_Install.NT.HW]
+AddReg  = RennsDisplay_HW_AddReg
+Include = wudfrd.inf
+Needs   = WUDFRD.NT.HW
+
+[RennsDisplay_Install.NT.Services]
+Include = wudfrd.inf
+Needs   = WUDFRD.NT.Services
+
+[RennsDisplay_Install.NT.Wdf]
+UmdfService                = RennsDisplay, RennsDisplay_WdfInstall
+UmdfServiceOrder           = RennsDisplay
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfHostProcessSharing     = ProcessSharingDisabled
+UmdfImpersonationLevel     = Identification
+
+[RennsDisplay_WdfInstall]
+UmdfLibraryVersion = 2.33.0
+ServiceBinary      = %13%\RennsDisplay.dll
+UmdfExtensions     = IddCx0102
+AddReg             = RennsDisplay_AddReg
+
+[RennsDisplay_HW_AddReg]
+HKR,, "UpperFilters", 0x00010000, "IndirectKmd"
+
+[RennsDisplay_AddReg]
+HKR, "WUDF", "DeviceGroupId", 0x00000000, "RennsDisplayGroup"
+
+[UMDriverCopy]
+RennsDisplay.dll,,,0x100
+
+[Strings]
+ManufacturerName = "RennsProject"
+DiskName         = "RennsProtocol USB 2.0 External Display Driver Disk"
+DeviceName       = "RennsProject USB 2.0 External Display Adapter (RennsProtocol)"

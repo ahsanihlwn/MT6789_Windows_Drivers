@@ -1,0 +1,52 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %Provider%
+DriverVer   = 12/20/2026,0.0.0.69
+CatalogFile = MtkUfshciBus.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NTarm64
+
+[Models.NTarm64]
+%Device% = Install,ACPI\MTKU0001
+
+[DestinationDirs]
+Files = 12
+
+[SourceDisksNames]
+1 = %Disk%,,,
+
+[SourceDisksFiles]
+MtkUfshciBus.sys = 1
+
+[Files]
+MtkUfshciBus.sys
+
+[Install.NT]
+CopyFiles = Files
+
+[Install.NT.Services]
+AddService = MtkUfshciBus,2,Service
+
+[Service]
+DisplayName    = %Device%
+ServiceType    = 1
+StartType      = 0
+ErrorControl   = 3
+LoadOrderGroup = "Boot Bus Extender"
+ServiceBinary  = %12%\MtkUfshciBus.sys
+
+[Install.NT.Wdf]
+KmdfService = MtkUfshciBus,WdfSection
+
+[WdfSection]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+Provider = "RennsProject"
+Device   = "MediaTek MT6789 UFSHCI Storage Bus Controller"
+Disk     = "MediaTek MT6789 UFSHCI Storage Driver Package"

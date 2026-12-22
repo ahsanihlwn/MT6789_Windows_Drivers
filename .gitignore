@@ -1,0 +1,34 @@
+# Compiled Windows driver & runtime artifacts
+*.sys
+*.dll
+*.exe
+*.lib
+*.obj
+*.o
+*.pdb
+*.exp
+*.cat
+*.ilk
+*.tlog
+*.log
+build/
+Build/
+out/
+target/
+BusPkg/
+EpPkg/
+
+# Private keys & certificates (NEVER commit!)
+*.pfx
+*.p12
+*.pvk
+*.key
+*.cer
+
+# Editor / OS junk
+.DS_Store
+Thumbs.db
+*.swp
+*.bak
+.vscode/
+.vs/

@@ -1,0 +1,67 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; Windows 11 ARM64 Display Power, Backlight PWM & Physical Buttons Driver
+; with Bidirectional Mali-G57 WDDM Protocol (MediaTek MT6789, ACPI\SANI000B).
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = HIDClass
+ClassGuid   = {745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
+Provider    = %Provider%
+DriverVer   = 12/20/2026,0.1.0.10
+CatalogFile = MtkDispPwm.cat
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models,NTarm64
+
+[Models.NTarm64]
+%Device% = Install,ACPI\SANI000B
+
+[DestinationDirs]
+DriverFiles = 12
+
+[SourceDisksNames]
+1 = %Disk%,,,
+
+[SourceDisksFiles]
+MtkDispPwm.sys = 1
+
+[DriverFiles]
+MtkDispPwm.sys
+
+[Install.NT]
+CopyFiles = DriverFiles
+
+[Install.NT.HW]
+AddReg = LowerFilter
+
+[LowerFilter]
+HKR,,LowerFilters,0x00010000,"vhf"
+
+[Install.NT.Services]
+AddService = MtkDispPwm,0x00000002,Service
+AddService = vhf,0,VhfService
+
+[Service]
+DisplayName   = %Device%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\MtkDispPwm.sys
+
+[VhfService]
+DisplayName   = "Virtual HID Framework"
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\vhf.sys
+
+[Install.NT.Wdf]
+KmdfService = MtkDispPwm,WdfSection
+
+[WdfSection]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+Provider = "RennsProject"
+Device   = "MediaTek MT6789 Display Power, Backlight PWM & Buttons"
+Disk     = "MediaTek MT6789 Display Power & Buttons Driver Package"

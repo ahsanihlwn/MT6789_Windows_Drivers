@@ -1,0 +1,82 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; MediaTek MT6789 ISP 6s Camera Subsystem AVStream Driver (SK Hynix HI1333 Rear + Samsung S5K4HAYX Front)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Camera
+ClassGuid   = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
+Provider    = %MfgName%
+DriverVer   = 12/20/2026,0.1.0.16
+CatalogFile = mtkisp6scamsys.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+MtkIsp6sCamSys.sys = 1
+
+[Manufacturer]
+%MfgName% = MtkCamSys,NTARM64
+
+[MtkCamSys.NTARM64]
+%DeviceDesc% = MtkCamSys_Install, ACPI\SANI000E
+
+[MtkCamSys_Install.NT]
+Include   = ks.inf, KSCAPTUR.inf
+Needs     = KS.Registration, KSCAPTUR.Registration.NT
+CopyFiles = MtkCamSys_CopyFiles
+
+[MtkCamSys_CopyFiles]
+MtkIsp6sCamSys.sys
+
+[MtkCamSys_Install.NT.Services]
+AddService = MtkIsp6sCamSys, 0x00000002, MtkCamSys_Service
+
+[MtkCamSys_Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\MtkIsp6sCamSys.sys
+
+[MtkCamSys_Install.NT.Interfaces]
+; Rear Camera — SK Hynix HI1333 (13MP, I2C8 @ 0x20, CSI1 -> SENINF3 -> CAMSV2)
+AddInterface = %KSCATEGORY_VIDEO_CAMERA%, %REF_REAR_CAM%,  MtkCamRear_Interface
+AddInterface = %KSCATEGORY_CAPTURE%,      %REF_REAR_CAM%,  MtkCamRear_Interface
+AddInterface = %KSCATEGORY_VIDEO%,        %REF_REAR_CAM%,  MtkCamRear_Interface
+; Front Camera — Samsung S5K4HAYX (8MP, I2C4 @ 0x10, CSI0 -> SENINF1 -> CAMSV2)
+AddInterface = %KSCATEGORY_VIDEO_CAMERA%, %REF_FRONT_CAM%, MtkCamFront_Interface
+AddInterface = %KSCATEGORY_CAPTURE%,      %REF_FRONT_CAM%, MtkCamFront_Interface
+AddInterface = %KSCATEGORY_VIDEO%,        %REF_FRONT_CAM%, MtkCamFront_Interface
+
+[MtkCamRear_Interface]
+AddReg = MtkCamRear_Interface_AddReg
+
+[MtkCamRear_Interface_AddReg]
+HKR,,CLSID,,%ProxyVCap.CLSID%
+HKR,,FriendlyName,,%RearCamFriendlyName%
+
+[MtkCamFront_Interface]
+AddReg = MtkCamFront_Interface_AddReg
+
+[MtkCamFront_Interface_AddReg]
+HKR,,CLSID,,%ProxyVCap.CLSID%
+HKR,,FriendlyName,,%FrontCamFriendlyName%
+
+[Strings]
+MfgName                = "RennsProject"
+DiskName               = "MediaTek MT6789 ISP 6s Camera Driver Disk"
+DeviceDesc             = "MediaTek MT6789 ISP 6s Camera Subsystem"
+ServiceDesc            = "MediaTek MT6789 ISP 6s Camera AVStream Driver"
+RearCamFriendlyName    = "SK Hynix HI1333 Rear Camera"
+FrontCamFriendlyName   = "Samsung S5K4HAYX Front Camera"
+ProxyVCap.CLSID        = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_CAPTURE      = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_VIDEO        = "{6994AD05-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_VIDEO_CAMERA = "{E5323777-F976-4f5b-9B55-B94699C46E44}"
+REF_REAR_CAM            = "{8A71E410-6789-4C8A-A4E2-74D108B40001}"
+REF_FRONT_CAM           = "{8A71E410-6789-4C8A-A4E2-74D108B40002}"
