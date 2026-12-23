@@ -2190,21 +2190,32 @@ static void ZeroMemLocal(void *p, uint32_t n) {
   while (n--) *b++ = 0u;
 }
 
-static void MaybeAutoReleaseModem(HANDLE h) {
+static int MaybeAutoReleaseModem(HANDLE h) {
   DWORD ret = 0;
   uint32_t waitTry;
-  if (gNoRelease) return;
+  int haveTel = 0;
+  if (gNoRelease) return 1;
 
-  /* Wait briefly on cold boot for MtkGen97Modem MbbCx adapter creation (Running=1, Adapter=1). */
-  for (waitTry = 0u; waitTry < 40u; ++waitTry) {
+  /* Wait patiently on cold boot/restart for MtkGen97Modem PrepareHardware + MbbCx
+   * adapter creation (Running=1, Adapter=1). On fast Windows reboots, the control
+   * device \\.\MtkGen97Modem exists before EvtDevicePrepareHardware sets gActiveModemCtx,
+   * so GET_TELEMETRY transiently returns ERROR_NOT_READY — keep retrying cleanly! */
+  for (waitTry = 0u; waitTry < 160u; ++waitTry) {
     ZeroMemLocal(&gTel, (uint32_t)sizeof(gTel));
     if (!DeviceIoControl(h, IOCTL_MTK_GEN97MD_GET_TELEMETRY, NULL, 0, &gTel, sizeof(gTel), &ret, NULL) ||
         ret < sizeof(gTel)) {
-      return;
+      DWORD err = GetLastError();
+      if (err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_INVALID_HANDLE ||
+          err == ERROR_NO_SUCH_DEVICE || err == ERROR_FILE_NOT_FOUND) {
+        return 0;
+      }
+      Sleep(250);
+      continue;
     }
+    haveTel = 1;
     if (gTel.MdReleased) {
       WriteStr("mtkfsd: MD1 already released; attaching to live CCCI_FS.\r\n");
-      return;
+      return 1;
     }
     if (gTel.Running && gTel.AdapterCreated) {
       break;
@@ -2212,14 +2223,16 @@ static void MaybeAutoReleaseModem(HANDLE h) {
     Sleep(250);
   }
 
-  if (gTel.Running && !gTel.MdReleased) {
+  if (haveTel && gTel.Running && !gTel.MdReleased) {
     WriteStr("mtkfsd: MD1 not yet released; sending IOCTL_MTK_GEN97MD_RELEASE_MODEM...\r\n");
     if (DeviceIoControl(h, IOCTL_MTK_GEN97MD_RELEASE_MODEM, NULL, 0, NULL, 0, &ret, NULL)) {
       WriteStr("mtkfsd: MD1 released cleanly; entering CCCI_FS server loop.\r\n");
-    } else {
-      WriteStr("mtkfsd: WARN IOCTL_MTK_GEN97MD_RELEASE_MODEM failed; continuing CCCI_FS loop.\r\n");
+      return 1;
     }
+    WriteStr("mtkfsd: WARN IOCTL_MTK_GEN97MD_RELEASE_MODEM failed; will retry if needed.\r\n");
+    return 0;
   }
+  return (haveTel && gTel.MdReleased) ? 1 : 0;
 }
 
 void mainCRTStartup(void) {
@@ -2277,11 +2290,12 @@ void mainCRTStartup(void) {
       } else {
         WriteStr("mtkfsd: serving CCCI_FS from fallback --ro-root + local overlay (zero UFS writes)...\r\n");
       }
-      MaybeAutoReleaseModem(h);
+      (void)MaybeAutoReleaseModem(h);
     }
 
     {
       uint32_t idleSpins = 0u;
+      uint32_t releaseCheckTicks = 0u;
       for (;;) {
         gReq.Len = 0u;
         if (DeviceIoControl(h, IOCTL_MTK_GEN97MD_POLL_FS_REQ, NULL, 0, &gReq, sizeof(gReq), &ret, NULL)) {
@@ -2289,6 +2303,7 @@ void mainCRTStartup(void) {
             const uint8_t *full_req = NULL;
             uint32_t full_req_len = 0u, full_resp_len = 0u;
             idleSpins = 0u;
+            releaseCheckTicks = 0u;
             if (ReassembleFsRx(gReq.Data, gReq.Len, &full_req, &full_req_len)) {
               if (HandleFsPacket(full_req, full_req_len, gFullResp, sizeof(gFullResp), &full_resp_len) &&
                   full_resp_len >= 20u) {
@@ -2318,6 +2333,15 @@ void mainCRTStartup(void) {
           Sleep(1);
         } else {
           Sleep(15);
+          /* Periodically verify MD1 was released (handles late PnP start / post-BSOD recovery). */
+          if (!gNoRelease && ++releaseCheckTicks >= 200u) {
+            releaseCheckTicks = 0u;
+            ZeroMemLocal(&gTel, (uint32_t)sizeof(gTel));
+            if (DeviceIoControl(h, IOCTL_MTK_GEN97MD_GET_TELEMETRY, NULL, 0, &gTel, sizeof(gTel), &ret, NULL) &&
+                ret >= sizeof(gTel) && gTel.Running && gTel.AdapterCreated && !gTel.MdReleased) {
+              (void)MaybeAutoReleaseModem(h);
+            }
+          }
         }
       }
     }
