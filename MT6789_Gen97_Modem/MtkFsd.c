@@ -108,7 +108,9 @@ static char gRoRoot[MTK_MD_FSD_PATH_CAP]  = "C:\\ProgramData\\SAN-I\\ModemRo";
 static char gOverlay[MTK_MD_FSD_PATH_CAP] = "C:\\ProgramData\\SAN-I\\ModemOverlay";
 static int  gTrace = 0;
 static int  gForceNoUfs = 0;
+static int  gNoRelease = 0;
 static int  gUfsActive = 0;
+static MTK_GEN97MD_TELEMETRY gTel;
 static HANDLE gUfsRoHandle = INVALID_HANDLE_VALUE;
 static UFS_RO_VOL gVolNvdata;
 static UFS_RO_VOL gVolProtect1;
@@ -2183,6 +2185,43 @@ static __declspec(noinline) void RunProbeUfs(void) {
   ExitProcess(3);
 }
 
+static void ZeroMemLocal(void *p, uint32_t n) {
+  uint8_t *b = (uint8_t *)p;
+  while (n--) *b++ = 0u;
+}
+
+static void MaybeAutoReleaseModem(HANDLE h) {
+  DWORD ret = 0;
+  uint32_t waitTry;
+  if (gNoRelease) return;
+
+  /* Wait briefly on cold boot for MtkGen97Modem MbbCx adapter creation (Running=1, Adapter=1). */
+  for (waitTry = 0u; waitTry < 40u; ++waitTry) {
+    ZeroMemLocal(&gTel, (uint32_t)sizeof(gTel));
+    if (!DeviceIoControl(h, IOCTL_MTK_GEN97MD_GET_TELEMETRY, NULL, 0, &gTel, sizeof(gTel), &ret, NULL) ||
+        ret < sizeof(gTel)) {
+      return;
+    }
+    if (gTel.MdReleased) {
+      WriteStr("mtkfsd: MD1 already released; attaching to live CCCI_FS.\r\n");
+      return;
+    }
+    if (gTel.Running && gTel.AdapterCreated) {
+      break;
+    }
+    Sleep(250);
+  }
+
+  if (gTel.Running && !gTel.MdReleased) {
+    WriteStr("mtkfsd: MD1 not yet released; sending IOCTL_MTK_GEN97MD_RELEASE_MODEM...\r\n");
+    if (DeviceIoControl(h, IOCTL_MTK_GEN97MD_RELEASE_MODEM, NULL, 0, NULL, 0, &ret, NULL)) {
+      WriteStr("mtkfsd: MD1 released cleanly; entering CCCI_FS server loop.\r\n");
+    } else {
+      WriteStr("mtkfsd: WARN IOCTL_MTK_GEN97MD_RELEASE_MODEM failed; continuing CCCI_FS loop.\r\n");
+    }
+  }
+}
+
 void mainCRTStartup(void) {
   static MTK_GEN97MD_FS_PKT gReq;
   static uint8_t gFullResp[MTK_MD_FSD_STREAM_CAP];
@@ -2203,47 +2242,78 @@ void mainCRTStartup(void) {
   if (HasFlag(cmd, "--no-ufs")) {
     gForceNoUfs = 1;
   }
+  if (HasFlag(cmd, "--no-release")) {
+    gNoRelease = 1;
+  }
   ParsePathFlag(cmd, "--ro-root", gRoRoot, sizeof(gRoRoot));
   ParsePathFlag(cmd, "--overlay", gOverlay, sizeof(gOverlay));
 
+  EnsureParentDirs(gOverlay);
   CreateDirectoryA(gOverlay, NULL);
-  (void)InitUfsRoVolumes();
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-  h = CreateFileA(MTK_GEN97MD_USER_DEVICE_PATH, GENERIC_READ | GENERIC_WRITE,
-                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-  if (h == INVALID_HANDLE_VALUE) {
-    WriteStr("mtkfsd: cannot open " MTK_GEN97MD_USER_DEVICE_PATH " (driver not loaded).\r\n");
-    ExitProcess(1);
+
+  /* Wait up to 15s on cold boot for MtkUfshciBus read-only UFS interface to initialize. */
+  if (!gForceNoUfs) {
+    uint32_t ufsTry;
+    for (ufsTry = 0u; ufsTry < 60u && !InitUfsRoVolumes(); ++ufsTry) {
+      Sleep(250);
+    }
   }
 
-  if (gUfsActive) {
-    WriteStr("mtkfsd: serving CCCI_FS live from physical UFS RO ext4 (nvdata/protect1/protect2) + local overlay (zero UFS writes)...\r\n");
-  } else {
-    WriteStr("mtkfsd: serving CCCI_FS from fallback --ro-root + local overlay (zero UFS writes)...\r\n");
-  }
-  {
-    uint32_t idleSpins = 0u;
-    for (;;) {
-      gReq.Len = 0u;
-      if (DeviceIoControl(h, IOCTL_MTK_GEN97MD_POLL_FS_REQ, NULL, 0, &gReq, sizeof(gReq), &ret, NULL) &&
-          gReq.Len >= 20u) {
-        const uint8_t *full_req = NULL;
-        uint32_t full_req_len = 0u, full_resp_len = 0u;
-        idleSpins = 0u;
-        if (ReassembleFsRx(gReq.Data, gReq.Len, &full_req, &full_req_len)) {
-          if (HandleFsPacket(full_req, full_req_len, gFullResp, sizeof(gFullResp), &full_resp_len) &&
-              full_resp_len >= 20u) {
-            SendFsResponseFragmented(h, gFullResp, full_resp_len);
+  /* Wait patiently on cold boot (and across PnP modem restarts) for \\.\MtkGen97Modem. */
+  h = INVALID_HANDLE_VALUE;
+  for (;;) {
+    if (h == INVALID_HANDLE_VALUE) {
+      if (!gForceNoUfs && !gUfsActive) {
+        (void)InitUfsRoVolumes();
+      }
+      h = CreateFileA(MTK_GEN97MD_USER_DEVICE_PATH, GENERIC_READ | GENERIC_WRITE,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+      if (h == INVALID_HANDLE_VALUE) {
+        Sleep(250);
+        continue;
+      }
+      if (gUfsActive) {
+        WriteStr("mtkfsd: serving CCCI_FS live from physical UFS RO ext4 (nvdata/protect1/protect2) + local overlay (zero UFS writes)...\r\n");
+      } else {
+        WriteStr("mtkfsd: serving CCCI_FS from fallback --ro-root + local overlay (zero UFS writes)...\r\n");
+      }
+      MaybeAutoReleaseModem(h);
+    }
+
+    {
+      uint32_t idleSpins = 0u;
+      for (;;) {
+        gReq.Len = 0u;
+        if (DeviceIoControl(h, IOCTL_MTK_GEN97MD_POLL_FS_REQ, NULL, 0, &gReq, sizeof(gReq), &ret, NULL)) {
+          if (gReq.Len >= 20u) {
+            const uint8_t *full_req = NULL;
+            uint32_t full_req_len = 0u, full_resp_len = 0u;
+            idleSpins = 0u;
+            if (ReassembleFsRx(gReq.Data, gReq.Len, &full_req, &full_req_len)) {
+              if (HandleFsPacket(full_req, full_req_len, gFullResp, sizeof(gFullResp), &full_resp_len) &&
+                  full_resp_len >= 20u) {
+                SendFsResponseFragmented(h, gFullResp, full_resp_len);
+              }
+            }
+            continue;
+          }
+        } else {
+          DWORD err = GetLastError();
+          if (err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_INVALID_HANDLE ||
+              err == ERROR_FILE_NOT_FOUND || err == ERROR_GEN_FAILURE ||
+              err == ERROR_OPERATION_ABORTED || err == ERROR_NO_SUCH_DEVICE) {
+            CloseHandle(h);
+            h = INVALID_HANDLE_VALUE;
+            Sleep(250);
+            break;
           }
         }
-      } else {
-        /* Sub-millisecond burst polling during MD1 boot/EL1 calib bursts so
-         * 1300+ sequential CMPT_READs finish in <1.5s instead of 21s; then
-         * back off cleanly to Sleep(15) when idle for ~0% CPU usage. */
-        if (idleSpins < 600u) {
+        /* Gentle burst polling during MD1 boot/EL1 calib bursts without starving
+         * Windows audio (audiodg.exe), then back off cleanly to Sleep(15) (~0% CPU). */
+        if (idleSpins < 120u) {
           ++idleSpins;
           SwitchToThread();
-        } else if (idleSpins < 1000u) {
+        } else if (idleSpins < 400u) {
           ++idleSpins;
           Sleep(1);
         } else {
