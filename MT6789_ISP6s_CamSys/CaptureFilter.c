@@ -87,7 +87,7 @@ DECLARE_SIMPLE_FRAMING_EX(
     gMtkCamAllocatorFraming,
     STATIC_KSMEMORY_TYPE_KERNEL_NONPAGED,
     KSALLOCATOR_REQUIREMENTF_SYSTEM_MEMORY | KSALLOCATOR_REQUIREMENTF_PREFERENCES_ONLY,
-    4,
+    8,
     0,
     640u * 480u * 3u / 2u,
     1280u * 720u * 2u
@@ -261,6 +261,9 @@ static NTSTATUS StartSensorForPin(MTK_CAM_PIN_CTX *pctx) {
   pctx->LastPts100ns  = 0;
   pctx->InFlightBuf   = 0u;
   pctx->HasInFlight   = TRUE;
+  if (ctx->DemosaicScratch) {
+    ctx->DemosaicScratch->gains_valid = 0u;
+  }
   if (pctx->Slot == CAM_SENSOR_SLOT_REAR) {
     pctx->AeLastShutter = 3344u;
     pctx->AeLastGainX16 = 96u;  /* 6.0x initial indoor gain */
@@ -457,6 +460,7 @@ static NTSTATUS MtkCamPinProcess(IN PKSPIN Pin) {
   {
     BOOLEAN pingPong = (ctx->DmaVirt[1] != NULL) ? TRUE : FALSE;
     ULONG curBuf = pctx->HasInFlight ? pctx->InFlightBuf : 0u;
+    const uint8_t *curVirt = (const uint8_t *)ctx->DmaVirt[curBuf];
     uint32_t avgG = 200u;
 
     if (!pctx->HasInFlight) {
@@ -470,62 +474,92 @@ static NTSTATUS MtkCamPinProcess(IN PKSPIN Pin) {
 
     if (capOk && pingPong) {
       /* Immediately arm the alternate DMA buffer so CAMSV2 captures frame N+1
-       * in parallel while the CPU demosaics frame N from curBuf! */
+       * in parallel while the CPU demosaics frame N from curBuf outside HwLock! */
       ULONG nextBuf = 1u - curBuf;
       MtkCamEnqueueFrame(&ctx->Ops, prof->camsv_idx, (uint32_t)ctx->DmaPhys[nextBuf].LowPart);
       pctx->InFlightBuf = nextBuf;
       pctx->HasInFlight = TRUE;
-    }
+      MtkCamUnlock(ctx);
 
-    if (capOk && sp->OffsetOut.Data && sp->OffsetOut.Count >= pctx->FrameBytes) {
-      KeMemoryBarrier();
-      if (pctx->FourCC == MTK_FOURCC_NV12) {
-        MtkBayerRaw10PackedToNv12Ex((const uint8_t *)ctx->DmaVirt[curBuf], pctx->SrcWidth, pctx->SrcHeight,
-                                    pctx->RawStride, prof->bayer_order, 1u,
-                                    sp->OffsetOut.Data, pctx->Width, pctx->Height,
-                                    ctx->DemosaicScratch, &avgG);
-      } else {
-        MtkBayerRaw10PackedToYuy2Ex((const uint8_t *)ctx->DmaVirt[curBuf], pctx->SrcWidth, pctx->SrcHeight,
-                                    pctx->RawStride, prof->bayer_order, 1u,
-                                    sp->OffsetOut.Data, pctx->Width, pctx->Height,
-                                    ctx->DemosaicScratch, &avgG);
+      if (sp->OffsetOut.Data && sp->OffsetOut.Count >= pctx->FrameBytes) {
+        KeMemoryBarrier();
+        if (pctx->FourCC == MTK_FOURCC_NV12) {
+          MtkBayerRaw10PackedToNv12Ex(curVirt, pctx->SrcWidth, pctx->SrcHeight,
+                                      pctx->RawStride, prof->bayer_order, 1u,
+                                      sp->OffsetOut.Data, pctx->Width, pctx->Height,
+                                      ctx->DemosaicScratch, &avgG);
+        } else {
+          MtkBayerRaw10PackedToYuy2Ex(curVirt, pctx->SrcWidth, pctx->SrcHeight,
+                                      pctx->RawStride, prof->bayer_order, 1u,
+                                      sp->OffsetOut.Data, pctx->Width, pctx->Height,
+                                      ctx->DemosaicScratch, &avgG);
+        }
+        /* Run closed-loop hardware AE/AG every 6th frame only when outside deadband */
+        if ((pctx->FrameIndex % 6ULL) == 0ULL && (avgG < 140u || avgG > 270u)) {
+          MtkCamLock(ctx);
+          if (pctx->Running && ctx->ActivePinCtx == pctx) {
+            UpdateHardwareAeAgLocked(pctx, avgG);
+          }
+          MtkCamUnlock(ctx);
+        }
       }
-      /* Run smooth closed-loop hardware AE/AG every 3rd frame */
-      if ((pctx->FrameIndex % 3ULL) == 0ULL) {
-        UpdateHardwareAeAgLocked(pctx, avgG);
+    } else {
+      if (capOk && sp->OffsetOut.Data && sp->OffsetOut.Count >= pctx->FrameBytes) {
+        KeMemoryBarrier();
+        if (pctx->FourCC == MTK_FOURCC_NV12) {
+          MtkBayerRaw10PackedToNv12Ex(curVirt, pctx->SrcWidth, pctx->SrcHeight,
+                                      pctx->RawStride, prof->bayer_order, 1u,
+                                      sp->OffsetOut.Data, pctx->Width, pctx->Height,
+                                      ctx->DemosaicScratch, &avgG);
+        } else {
+          MtkBayerRaw10PackedToYuy2Ex(curVirt, pctx->SrcWidth, pctx->SrcHeight,
+                                      pctx->RawStride, prof->bayer_order, 1u,
+                                      sp->OffsetOut.Data, pctx->Width, pctx->Height,
+                                      ctx->DemosaicScratch, &avgG);
+        }
+        if ((pctx->FrameIndex % 6ULL) == 0ULL && (avgG < 140u || avgG > 270u)) {
+          UpdateHardwareAeAgLocked(pctx, avgG);
+        }
       }
-    }
-
-    if (!pingPong && pctx->Running) {
-      MtkCamEnqueueFrame(&ctx->Ops, prof->camsv_idx, (uint32_t)ctx->DmaPhys[0].LowPart);
-      pctx->InFlightBuf = 0u;
-      pctx->HasInFlight = TRUE;
+      if (!pingPong && pctx->Running) {
+        MtkCamEnqueueFrame(&ctx->Ops, prof->camsv_idx, (uint32_t)ctx->DmaPhys[0].LowPart);
+        pctx->InFlightBuf = 0u;
+        pctx->HasInFlight = TRUE;
+      }
+      MtkCamUnlock(ctx);
     }
   }
-  MtkCamUnlock(ctx);
 
   if (capOk && sp->OffsetOut.Data && sp->OffsetOut.Count >= pctx->FrameBytes) {
     PKSSTREAM_HEADER hdr = sp->StreamHeader;
     if (hdr) {
       LARGE_INTEGER qpcFreq, qpcNow;
       LONGLONG pts100ns = 0;
+      LONGLONG prevPts = pctx->LastPts100ns;
+      LONGLONG frameDur = pctx->FrameInterval;
       qpcNow = KeQueryPerformanceCounter(&qpcFreq);
       if (qpcFreq.QuadPart > 0) {
         ULONGLONG q = (ULONGLONG)qpcNow.QuadPart;
         ULONGLONG f = (ULONGLONG)qpcFreq.QuadPart;
         pts100ns = (LONGLONG)((q / f) * 10000000ULL + ((q % f) * 10000000ULL) / f);
       }
-      if (pts100ns <= pctx->LastPts100ns) {
-        pts100ns = pctx->LastPts100ns + 1LL;
+      if (pts100ns <= prevPts) {
+        pts100ns = prevPts + 1LL;
+      }
+      if (prevPts > 0) {
+        LONGLONG delta = pts100ns - prevPts;
+        if (delta < 166667LL) delta = 166667LL;
+        if (delta > 1000000LL) delta = 1000000LL;
+        frameDur = delta;
       }
       pctx->LastPts100ns = pts100ns;
 
-      /* Exact Microsoft WDK avssamp pattern + 100ns QPC PresentationTime for Win11 FrameServer */
+      /* Exact Microsoft WDK avssamp pattern + real 100ns QPC PresentationTime & Duration */
       hdr->DataUsed                     = pctx->FrameBytes;
       hdr->PresentationTime.Time        = pts100ns;
       hdr->PresentationTime.Numerator   = 1;
       hdr->PresentationTime.Denominator = 1;
-      hdr->Duration                     = pctx->FrameInterval;
+      hdr->Duration                     = frameDur;
       hdr->OptionsFlags                 = KSSTREAM_HEADER_OPTIONSF_TIMEVALID |
                                           KSSTREAM_HEADER_OPTIONSF_DURATIONVALID |
                                           KSSTREAM_HEADER_OPTIONSF_SPLICEPOINT;

@@ -6,7 +6,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Camera
 ClassGuid   = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider    = %MfgName%
-DriverVer   = 12/20/2026,0.1.0.16
+DriverVer   = 12/24/2026,0.1.0.17
 CatalogFile = mtkisp6scamsys.cat
 PnpLockdown = 1
 

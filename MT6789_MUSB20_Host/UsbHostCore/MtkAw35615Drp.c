@@ -54,9 +54,9 @@ int MtkAw35615ProbeReadOnly(const MTK_AW35615_IO *io, MTK_AW35615_STATE *st) {
   return 1;
 }
 
-/* Measure CC termination under stock Source Rp Default (80 uA / 500 mA):
+/* Measure CC termination under verified Source Rp 1.5A (180 uA):
  *   MDAC=0x25 (1.60V): COMP==1 -> Open (0)
- *   MDAC=0x04 (0.21V): COMP==1 -> Rd (~0.41V, 2), COMP==0 -> Ra (~0.08V, 1) */
+ *   MDAC=0x09 (0.42V): COMP==1 -> Rd (2), COMP==0 -> Ra (1) */
 static uint8_t AwMeasureSourceCcPin(const MTK_AW35615_IO *io, MTK_AW35615_STATE *st, uint8_t cc_pin) {
   uint8_t sw0 = (cc_pin == 1u) ? 0xC4u : 0xC8u; /* PU_EN2|PU_EN1|MEAS_CCx */
   uint8_t s0_hi = 0u, s0_lo = 0u;
@@ -148,7 +148,7 @@ int MtkAw35615EnterDrpToggle(const MTK_AW35615_IO *io, MTK_AW35615_STATE *st) {
   if (!AwW(io, st, AW35615_REG_MASKA, 0xBFu)) return 0; /* Unmask I_TOGDONE only */
   if (!AwW(io, st, AW35615_REG_MASKB, 0xFFu)) return 0;
   if (!AwW(io, st, AW35615_REG_MEASURE, AW35615_MDAC_VOPEN_DEF)) return 0;
-  if (!AwW(io, st, AW35615_REG_CONTROL0, AW35615_CTL0_HOST_CUR_DEF)) return 0; /* INT_MASK=1 | HOST_CUR=500mA */
+  if (!AwW(io, st, AW35615_REG_CONTROL0, AW35615_CTL0_HOST_CUR_DEF)) return 0; /* INT_MASK=1 | HOST_CUR=1.5A */
   if (!AwW(io, st, AW35615_REG_POWER, 0x01u)) return 0;
 
   (void)AwR(io, st, AW35615_REG_INTERRUPTA, &dummy);
@@ -224,7 +224,7 @@ int MtkAw35615EnterSourceRp(const MTK_AW35615_IO *io,
    * Drive Source Rp pull-ups BEFORE clearing TOGGLE=0 so hubs never see a brief Rd drop! */
   if (!AwW(io, st, AW35615_REG_POWER, 0x07u)) return 0;
   if (!AwW(io, st, AW35615_REG_SWITCHES1, 0x00u)) return 0;
-  if (!AwW(io, st, AW35615_REG_CONTROL0, AW35615_CTL0_HOST_CUR_DEF)) return 0; /* INT_MASK=1 | HOST_CUR=500mA */
+  if (!AwW(io, st, AW35615_REG_CONTROL0, AW35615_CTL0_HOST_CUR_DEF)) return 0; /* INT_MASK=1 | HOST_CUR=1.5A */
   if (!AwW(io, st, AW35615_REG_MEASURE, AW35615_MDAC_VOPEN_DEF)) return 0;    /* 1.60V vOpen threshold */
   if (!AwW(io, st, AW35615_REG_SWITCHES0, 0xC4u)) return 0;/* PU_EN2|PU_EN1|MEAS_CC1 */
   if (!AwW(io, st, AW35615_REG_CONTROL2, 0x00u)) return 0; /* Disable DRP toggle */
@@ -281,7 +281,7 @@ int MtkAw35615CheckSourceAttached(const MTK_AW35615_IO *io, MTK_AW35615_STATE *s
   }
   st->vbus_ok      = (uint8_t)((s0 >> 7) & 1u);
   st->last_status0 = s0;
-  /* Under Rp Default (80uA) with MDAC=0x25 (1.60V): COMP==0 means Rd (<1.6V) still attached;
+  /* Under Rp 1.5A (180uA) with MDAC=0x25 (1.60V): COMP==0 means Rd (<1.6V) still attached;
    * COMP==1 means Open (>1.6V) -> Sink unplugged! */
   return ((s0 & 0x20u) == 0u) ? 1 : 0;
 }

@@ -82,6 +82,11 @@ typedef struct {
   uint8_t  row1[4608];
   uint16_t sx_grp[1920];
   uint8_t  sx_sub[1920];
+  uint32_t gain_r_q8;
+  uint32_t gain_g_q8;
+  uint32_t gain_b_q8;
+  uint32_t avg_g;
+  uint8_t  gains_valid;
 } MTK_CAM_DEMOSAIC_SCRATCH;
 
 /* Pure integer Bayer RAW10 (packed MTISP 5B/4px OR unpacked 16-bit) -> NV12 / YUY2 */

@@ -28,13 +28,23 @@ static const uint8_t kGammaLut[256] = {
   255,255,255,255,255,255,255,255,255,255,255,255,255,255,255,255
 };
 
-/* 64-bit burst copy from uncached DMA row into L1-cached scratch buffer */
+/* 128-bit pair burst copy (ldp/stp on ARM64) from Normal-NC DMA row into L1-cached scratch */
 static void CopyDmaRowFast(uint8_t *dst, const uint8_t *src, uint32_t len) {
   uint64_t *d64 = (uint64_t *)dst;
   const uint64_t *s64 = (const uint64_t *)src;
   uint32_t q = len >> 3;
-  uint32_t i;
-  for (i = 0u; i < q; ++i) {
+  uint32_t i = 0u;
+  for (; i + 3u < q; i += 4u) {
+    uint64_t v0 = s64[i];
+    uint64_t v1 = s64[i + 1u];
+    uint64_t v2 = s64[i + 2u];
+    uint64_t v3 = s64[i + 3u];
+    d64[i]      = v0;
+    d64[i + 1u] = v1;
+    d64[i + 2u] = v2;
+    d64[i + 3u] = v3;
+  }
+  for (; i < q; ++i) {
     d64[i] = s64[i];
   }
   for (i = q << 3; i < len; ++i) {
@@ -102,6 +112,34 @@ static __inline uint8_t ClampU8(int32_t v) {
   return (uint8_t)v;
 }
 
+static void ComputeGainsFromSums(uint64_t sum_r, uint64_t sum_g, uint64_t sum_b, uint32_t cnt,
+                                 uint32_t *gain_r_q8, uint32_t *gain_g_q8, uint32_t *gain_b_q8,
+                                 uint32_t *out_avg_g) {
+  if (cnt == 0u) {
+    *gain_r_q8 = 256u; *gain_g_q8 = 256u; *gain_b_q8 = 256u;
+    if (out_avg_g) *out_avg_g = 200u;
+    return;
+  }
+  {
+    uint32_t avg_g = (uint32_t)(sum_g / cnt);
+    uint32_t avg_r = (uint32_t)(sum_r / cnt);
+    uint32_t avg_b = (uint32_t)(sum_b / cnt);
+    uint32_t base_q8 = (avg_g > 6u) ? ((250u * 256u) / avg_g) : 512u;
+    if (out_avg_g) *out_avg_g = avg_g;
+    if (base_q8 < 180u) base_q8 = 180u;
+    if (base_q8 > 1152u) base_q8 = 1152u;
+    uint32_t gr = (avg_r > 8u) ? ((base_q8 * avg_g) / avg_r) : base_q8;
+    uint32_t gb = (avg_b > 8u) ? ((base_q8 * avg_g) / avg_b) : base_q8;
+    if (gr < (base_q8 * 6u) / 10u) gr = (base_q8 * 6u) / 10u;
+    if (gr > (base_q8 * 22u) / 10u) gr = (base_q8 * 22u) / 10u;
+    if (gb < (base_q8 * 6u) / 10u) gb = (base_q8 * 6u) / 10u;
+    if (gb > (base_q8 * 22u) / 10u) gb = (base_q8 * 22u) / 10u;
+    *gain_r_q8 = gr;
+    *gain_g_q8 = base_q8;
+    *gain_b_q8 = gb;
+  }
+}
+
 /* Fast sparse 20x20 grid AWB + digital trim + export raw average green (0..959) for HW AE/AG */
 static void ComputeAutoGains(const uint8_t *raw10, uint32_t src_w, uint32_t src_h, uint32_t src_stride,
                              uint32_t bayer_order, uint32_t packed10,
@@ -128,29 +166,7 @@ static void ComputeAutoGains(const uint8_t *raw10, uint32_t src_w, uint32_t src_
       cnt++;
     }
   }
-  if (cnt == 0u) {
-    *gain_r_q8 = 256u; *gain_g_q8 = 256u; *gain_b_q8 = 256u;
-    if (out_avg_g) *out_avg_g = 200u;
-    return;
-  }
-  {
-    uint32_t avg_g = (uint32_t)(sum_g / cnt);
-    uint32_t avg_r = (uint32_t)(sum_r / cnt);
-    uint32_t avg_b = (uint32_t)(sum_b / cnt);
-    uint32_t base_q8 = (avg_g > 6u) ? ((250u * 256u) / avg_g) : 512u;
-    if (out_avg_g) *out_avg_g = avg_g;
-    if (base_q8 < 180u) base_q8 = 180u;
-    if (base_q8 > 1152u) base_q8 = 1152u;
-    uint32_t gr = (avg_r > 8u) ? ((base_q8 * avg_g) / avg_r) : base_q8;
-    uint32_t gb = (avg_b > 8u) ? ((base_q8 * avg_g) / avg_b) : base_q8;
-    if (gr < (base_q8 * 6u) / 10u) gr = (base_q8 * 6u) / 10u;
-    if (gr > (base_q8 * 22u) / 10u) gr = (base_q8 * 22u) / 10u;
-    if (gb < (base_q8 * 6u) / 10u) gb = (base_q8 * 6u) / 10u;
-    if (gb > (base_q8 * 22u) / 10u) gb = (base_q8 * 22u) / 10u;
-    *gain_r_q8 = gr;
-    *gain_g_q8 = base_q8;
-    *gain_b_q8 = gb;
-  }
+  ComputeGainsFromSums(sum_r, sum_g, sum_b, cnt, gain_r_q8, gain_g_q8, gain_b_q8, out_avg_g);
 }
 
 void MtkBayerRaw10PackedToNv12Ex(const uint8_t *raw10, uint32_t src_w, uint32_t src_h, uint32_t src_stride,
@@ -167,9 +183,24 @@ void MtkBayerRaw10PackedToNv12Ex(const uint8_t *raw10, uint32_t src_w, uint32_t 
   uint32_t dy, dx;
   if (!raw10 || !dst_nv12 || src_w < 4u || src_h < 4u || dst_w < 2u || dst_h < 2u) return;
 
-  ComputeAutoGains(raw10, src_w, src_h, src_stride, bayer_order, packed10, &gr, &gg, &gb, out_avg_g);
+  if (use_fast && scratch->gains_valid) {
+    gr = scratch->gain_r_q8;
+    gg = scratch->gain_g_q8;
+    gb = scratch->gain_b_q8;
+  } else {
+    ComputeAutoGains(raw10, src_w, src_h, src_stride, bayer_order, packed10, &gr, &gg, &gb, out_avg_g);
+    if (use_fast) {
+      scratch->gain_r_q8 = gr;
+      scratch->gain_g_q8 = gg;
+      scratch->gain_b_q8 = gb;
+      scratch->avg_g = out_avg_g ? *out_avg_g : 200u;
+      scratch->gains_valid = 1u;
+    }
+  }
 
   if (use_fast) {
+    uint64_t sum_r = 1u, sum_g = 1u, sum_b = 1u;
+    uint32_t stat_cnt = 0u;
     /* Precompute X group byte offsets once per frame (ZERO divisions in pixel loop!) */
     for (dx = 0u; dx < dst_w; ++dx) {
       uint32_t sx = ((dx * (src_w - 2u)) / dst_w) & ~1u;
@@ -183,6 +214,7 @@ void MtkBayerRaw10PackedToNv12Ex(const uint8_t *raw10, uint32_t src_w, uint32_t 
       const uint8_t *r1 = scratch->row1;
       uint8_t *y_row = dst_y + (size_t)dy * dst_w;
       uint8_t *uv_row = ((dy & 1u) == 0u) ? (dst_uv + (size_t)(dy >> 1) * dst_w) : NULL;
+      uint32_t sample_row = ((dy & 31u) == 16u) ? 1u : 0u;
 
       if (sy != prev_sy) {
         const uint8_t *src0 = raw10 + (size_t)sy * src_stride;
@@ -204,6 +236,9 @@ void MtkBayerRaw10PackedToNv12Ex(const uint8_t *raw10, uint32_t src_w, uint32_t 
           rv = (rv > 64u) ? (rv - 64u) : 0u;
           gv = (gv > 64u) ? (gv - 64u) : 0u;
           bv = (bv > 64u) ? (bv - 64u) : 0u;
+          if (sample_row && ((dx & 31u) == 16u)) {
+            sum_r += rv; sum_g += gv; sum_b += bv; stat_cnt++;
+          }
           rv = (rv * gr) >> 10; if (rv > 255u) rv = 255u;
           gv = (gv * gg) >> 10; if (gv > 255u) gv = 255u;
           bv = (bv * gb) >> 10; if (bv > 255u) bv = 255u;
@@ -236,6 +271,18 @@ void MtkBayerRaw10PackedToNv12Ex(const uint8_t *raw10, uint32_t src_w, uint32_t 
           y_row[dx] = (uint8_t)(((66u * r8 + 129u * g8 + 25u * b8 + 128u) >> 8) + 16u);
         }
       }
+    }
+    if (stat_cnt > 0u) {
+      uint32_t ngr, ngg, ngb, navg = 200u;
+      ComputeGainsFromSums(sum_r, sum_g, sum_b, stat_cnt, &ngr, &ngg, &ngb, &navg);
+      /* Smooth 1-frame feedback (75% prev + 25% new) eliminates flicker and extra DMA reads */
+      scratch->gain_r_q8 = (scratch->gain_r_q8 * 3u + ngr) >> 2;
+      scratch->gain_g_q8 = (scratch->gain_g_q8 * 3u + ngg) >> 2;
+      scratch->gain_b_q8 = (scratch->gain_b_q8 * 3u + ngb) >> 2;
+      scratch->avg_g     = navg;
+      if (out_avg_g) *out_avg_g = navg;
+    } else if (out_avg_g) {
+      *out_avg_g = scratch->avg_g;
     }
     return;
   }

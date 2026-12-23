@@ -205,7 +205,7 @@ static VOID FreeHardwareResources(MTK_CAM_DEVICE_CTX *ctx) {
   ctx->HwReady = FALSE;
   for (i = 0; i < MTK_CAM_DMA_BUF_COUNT; ++i) {
     if (ctx->DmaVirt[i]) {
-      MmFreeContiguousMemorySpecifyCache(ctx->DmaVirt[i], ctx->DmaBytes, MmNonCached);
+      MmFreeContiguousMemorySpecifyCache(ctx->DmaVirt[i], ctx->DmaBytes, MmWriteCombined);
       ctx->DmaVirt[i] = NULL;
       ctx->DmaPhys[i].QuadPart = 0;
     }
@@ -315,7 +315,7 @@ static NTSTATUS MtkCamDeviceStart(
   ctx->DmaBytes = MTK_CAM_DMA_BYTES;
   for (i = 0; i < MTK_CAM_DMA_BUF_COUNT; ++i) {
     PVOID dmaVa = MmAllocateContiguousMemorySpecifyCache(
-        MTK_CAM_DMA_BYTES, lowAddr, highAddr, boundaryAddr, MmNonCached);
+        MTK_CAM_DMA_BYTES, lowAddr, highAddr, boundaryAddr, MmWriteCombined);
     if (!dmaVa) {
       if (i == 0u) {
         FreeHardwareResources(ctx);
@@ -325,7 +325,7 @@ static NTSTATUS MtkCamDeviceStart(
     }
     PHYSICAL_ADDRESS dmaPa = MmGetPhysicalAddress(dmaVa);
     if (dmaPa.QuadPart == 0 || dmaPa.QuadPart + MTK_CAM_DMA_BYTES > 0x100000000ULL) {
-      MmFreeContiguousMemorySpecifyCache(dmaVa, MTK_CAM_DMA_BYTES, MmNonCached);
+      MmFreeContiguousMemorySpecifyCache(dmaVa, MTK_CAM_DMA_BYTES, MmWriteCombined);
       if (i == 0u) {
         FreeHardwareResources(ctx);
         return STATUS_INSUFFICIENT_RESOURCES;

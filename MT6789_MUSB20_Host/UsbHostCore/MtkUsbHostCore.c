@@ -371,12 +371,14 @@ int MtkMusb20HostPollEvents(const MTK_MUSB20_HOST_OPS *ops, MTK_MUSB20_HOST_STAT
   }
   if ((intr & MTK_MUSB20_INTR_BABBLE) != 0u) {
     st->error_count++;
-    if ((devctl & MTK_MUSB20_DEVCTL_SESSION) == 0u) {
+    if (st->port_connected && (devctl & MTK_MUSB20_DEVCTL_SESSION) == 0u) {
       st->vbus_error = 1u;
     }
   }
-  if ((devctl & MTK_MUSB20_DEVCTL_SESSION) == 0u) {
-    st->vbus_error = 1u;
+  /* Never trigger fatal vbus_error solely because DEVCTL.SESSION transiently reads 0
+   * without INTR_VBUSERROR; gently re-assert SESSION so hot-plugged devices keep VBUS. */
+  if ((devctl & MTK_MUSB20_DEVCTL_SESSION) == 0u && !st->vbus_error) {
+    m_w8(ops, MTK_MUSB20_DEVCTL, (uint8_t)(devctl | MTK_MUSB20_DEVCTL_SESSION));
   }
   if ((intr & MTK_MUSB20_INTR_CONNECT) != 0u ||
       (!st->port_connected && ((devctl & (MTK_MUSB20_DEVCTL_FSDEV | MTK_MUSB20_DEVCTL_LSDEV)) != 0u) &&
