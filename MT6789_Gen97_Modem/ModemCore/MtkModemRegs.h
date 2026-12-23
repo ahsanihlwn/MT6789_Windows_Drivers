@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * Stock-verified hardware register, SMC, CCCI, RPC, FS, DTBO SIM, and MBIM 1.0
- * contract for MediaTek MT6789 Platform (MediaTek MT6789 Helio G99 Gen97 MD1).
+ * contract for MediaTek MT6789 Platform (Gen97 MD1).
  *
  * Provenance (zero invented addresses/IDs):
  *   - MT6789/vendor_boot/dtb/0.dts (mddriver, ccifdriver@10209000, dpmaif@10014000, mt6366)

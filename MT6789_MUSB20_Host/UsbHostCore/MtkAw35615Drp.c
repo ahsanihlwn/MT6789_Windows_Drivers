@@ -54,26 +54,26 @@ int MtkAw35615ProbeReadOnly(const MTK_AW35615_IO *io, MTK_AW35615_STATE *st) {
   return 1;
 }
 
-/* Measure CC termination under Source Rp 1.5A (exact aw35615_whole.ko sequence):
+/* Measure CC termination under stock Source Rp Default (80 uA / 500 mA):
  *   MDAC=0x25 (1.60V): COMP==1 -> Open (0)
- *   MDAC=0x09 (0.42V): COMP==1 -> Rd (2), COMP==0 -> Ra (1) */
+ *   MDAC=0x04 (0.21V): COMP==1 -> Rd (~0.41V, 2), COMP==0 -> Ra (~0.08V, 1) */
 static uint8_t AwMeasureSourceCcPin(const MTK_AW35615_IO *io, MTK_AW35615_STATE *st, uint8_t cc_pin) {
   uint8_t sw0 = (cc_pin == 1u) ? 0xC4u : 0xC8u; /* PU_EN2|PU_EN1|MEAS_CCx */
   uint8_t s0_hi = 0u, s0_lo = 0u;
 
-  if (!AwW(io, st, AW35615_REG_MEASURE, 0x25u)) return AW35615_TERM_OPEN;
+  if (!AwW(io, st, AW35615_REG_MEASURE, AW35615_MDAC_VOPEN_DEF)) return AW35615_TERM_OPEN;
   if (!AwW(io, st, AW35615_REG_SWITCHES0, sw0)) return AW35615_TERM_OPEN;
   AwDelay(io, 500u);
   if (!AwR(io, st, AW35615_REG_STATUS0, &s0_hi)) return AW35615_TERM_OPEN;
   if ((s0_hi & 0x20u) != 0u) return AW35615_TERM_OPEN; /* > 1.6V -> Open */
 
-  if (!AwW(io, st, AW35615_REG_MEASURE, 0x09u)) return AW35615_TERM_OPEN;
+  if (!AwW(io, st, AW35615_REG_MEASURE, AW35615_MDAC_VRD_DEF)) return AW35615_TERM_OPEN;
   AwDelay(io, 1000u);
   if (!AwR(io, st, AW35615_REG_STATUS0, &s0_lo)) {
-    (void)AwW(io, st, AW35615_REG_MEASURE, 0x25u);
+    (void)AwW(io, st, AW35615_REG_MEASURE, AW35615_MDAC_VOPEN_DEF);
     return AW35615_TERM_OPEN;
   }
-  (void)AwW(io, st, AW35615_REG_MEASURE, 0x25u);
+  (void)AwW(io, st, AW35615_REG_MEASURE, AW35615_MDAC_VOPEN_DEF);
   return ((s0_lo & 0x20u) != 0u) ? AW35615_TERM_RD : AW35615_TERM_RA;
 }
 
@@ -147,8 +147,8 @@ int MtkAw35615EnterDrpToggle(const MTK_AW35615_IO *io, MTK_AW35615_STATE *st) {
   if (!AwW(io, st, AW35615_REG_MASK, 0xFFu)) return 0;
   if (!AwW(io, st, AW35615_REG_MASKA, 0xBFu)) return 0; /* Unmask I_TOGDONE only */
   if (!AwW(io, st, AW35615_REG_MASKB, 0xFFu)) return 0;
-  if (!AwW(io, st, AW35615_REG_MEASURE, 0x25u)) return 0;
-  if (!AwW(io, st, AW35615_REG_CONTROL0, 0x28u)) return 0; /* INT_MASK=1 | HOST_CUR=1.5A */
+  if (!AwW(io, st, AW35615_REG_MEASURE, AW35615_MDAC_VOPEN_DEF)) return 0;
+  if (!AwW(io, st, AW35615_REG_CONTROL0, AW35615_CTL0_HOST_CUR_DEF)) return 0; /* INT_MASK=1 | HOST_CUR=500mA */
   if (!AwW(io, st, AW35615_REG_POWER, 0x01u)) return 0;
 
   (void)AwR(io, st, AW35615_REG_INTERRUPTA, &dummy);
@@ -224,8 +224,8 @@ int MtkAw35615EnterSourceRp(const MTK_AW35615_IO *io,
    * Drive Source Rp pull-ups BEFORE clearing TOGGLE=0 so hubs never see a brief Rd drop! */
   if (!AwW(io, st, AW35615_REG_POWER, 0x07u)) return 0;
   if (!AwW(io, st, AW35615_REG_SWITCHES1, 0x00u)) return 0;
-  if (!AwW(io, st, AW35615_REG_CONTROL0, 0x28u)) return 0; /* INT_MASK=1 | HOST_CUR=1.5A */
-  if (!AwW(io, st, AW35615_REG_MEASURE, 0x25u)) return 0;  /* 1.60V vOpen threshold */
+  if (!AwW(io, st, AW35615_REG_CONTROL0, AW35615_CTL0_HOST_CUR_DEF)) return 0; /* INT_MASK=1 | HOST_CUR=500mA */
+  if (!AwW(io, st, AW35615_REG_MEASURE, AW35615_MDAC_VOPEN_DEF)) return 0;    /* 1.60V vOpen threshold */
   if (!AwW(io, st, AW35615_REG_SWITCHES0, 0xC4u)) return 0;/* PU_EN2|PU_EN1|MEAS_CC1 */
   if (!AwW(io, st, AW35615_REG_CONTROL2, 0x00u)) return 0; /* Disable DRP toggle */
 
@@ -262,12 +262,26 @@ int MtkAw35615EnterSourceRp(const MTK_AW35615_IO *io,
 }
 
 int MtkAw35615CheckSourceAttached(const MTK_AW35615_IO *io, MTK_AW35615_STATE *st) {
-  uint8_t s0 = 0u;
+  uint8_t s0 = 0u, sw0 = 0u, meas = 0u, want_sw0;
   if (!io || !st) return -1;
   if (!AwR(io, st, AW35615_REG_STATUS0, &s0)) return -1;
+  if ((s0 & 0x20u) != 0u) {
+    /* Verify Source Rp pull-ups and 1.60V MDAC were not disturbed before reporting Open */
+    want_sw0 = (st->active_cc == 2u) ? 0xC8u : 0xC4u;
+    if (AwR(io, st, AW35615_REG_SWITCHES0, &sw0) && AwR(io, st, AW35615_REG_MEASURE, &meas)) {
+      if ((sw0 & 0xCCu) != want_sw0 || meas != AW35615_MDAC_VOPEN_DEF) {
+        (void)AwW(io, st, AW35615_REG_CONTROL0, AW35615_CTL0_HOST_CUR_DEF);
+        (void)AwW(io, st, AW35615_REG_MEASURE, AW35615_MDAC_VOPEN_DEF);
+        (void)AwW(io, st, AW35615_REG_SWITCHES0, want_sw0);
+        AwDelay(io, 500u);
+        if (!AwR(io, st, AW35615_REG_STATUS0, &s0)) return -1;
+        st->last_switches0 = want_sw0;
+      }
+    }
+  }
   st->vbus_ok      = (uint8_t)((s0 >> 7) & 1u);
   st->last_status0 = s0;
-  /* Under Rp 1.5A with MDAC=0x25 (1.60V): COMP==0 means Rd (<1.6V) still attached;
+  /* Under Rp Default (80uA) with MDAC=0x25 (1.60V): COMP==0 means Rd (<1.6V) still attached;
    * COMP==1 means Open (>1.6V) -> Sink unplugged! */
   return ((s0 & 0x20u) == 0u) ? 1 : 0;
 }

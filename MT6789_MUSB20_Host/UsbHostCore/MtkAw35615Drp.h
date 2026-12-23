@@ -47,7 +47,13 @@ extern "C" {
 #define AW35615_TOGSS_SNK2      0x06u /* Rp detected on CC2 -> Sink/Charger */
 #define AW35615_TOGSS_AUDIO_ACC 0x07u /* Ra on both CC1 & CC2 */
 
-/* Source CC termination decode (under Rp 1.5A) */
+/* Source CC termination decode (under stock Rp Default 80 uA / 500 mA):
+ *   CONTROL0 = 0x24 (INT_MASK=1 | HOST_CUR=01b = 80 uA Default USB Power, matching stock aw35615_whole.ko 0x04)
+ *   MDAC 0x25 = 1.60 V (vOpen), MDAC 0x04 = 0.21 V (vRd vs vRa under 80 uA: Ra ~0.08 V, Rd ~0.41 V). */
+#define AW35615_CTL0_HOST_CUR_DEF 0x24u
+#define AW35615_MDAC_VOPEN_DEF    0x25u
+#define AW35615_MDAC_VRD_DEF      0x04u
+
 #define AW35615_TERM_OPEN       0u
 #define AW35615_TERM_RA         1u
 #define AW35615_TERM_RD         2u

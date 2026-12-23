@@ -111,6 +111,8 @@ typedef struct _MTK_MUSB20_CTRL_CTX {
   ULONG              TypecDetachDebounce;
   ULONG              TypecCooldownTicks;
   ULONG              TypecManualPollDiv;
+  ULONG              VbusErrRetryCount;
+  ULONG              SourceStableTicks;
   ULONG              AutoAttachCount;
   ULONG              AutoDetachCount;
 
@@ -603,6 +605,50 @@ static void SafeHostDisableLocked(PMTK_MUSB20_CTRL_CTX c,
                                   ULONG *compCount,
                                   ULONG maxComp);
 
+static BOOLEAN HandleVbusErrorLocked(PMTK_MUSB20_CTRL_CTX c,
+                                     MTK_MUSB20_PENDING_COMP *comps,
+                                     ULONG *compCount,
+                                     ULONG maxComp) {
+  MTK_BAT_USB_OTG_RESP batResp;
+  NTSTATUS bst;
+  if (!c) return FALSE;
+  c->Core.vbus_error = 0u;
+  c->SourceStableTicks = 0u;
+
+  /* Stock Linux musb vbuserr_retry pattern: allow up to 3 transient inrush/babble
+   * session recoveries so RGB keyboards, hubs/mice, and phones never drop on hot-plug. */
+  if (c->VbusErrRetryCount < 3u) {
+    c->VbusErrRetryCount++;
+    WinUsbDelayUs(c, 50000u); /* 50 ms capacitive inrush settle */
+    bst = CallBatteryOtgIoctl(MTK_BAT_OTG_OP_STATUS, &batResp);
+    if (NT_SUCCESS(bst)) {
+      SyncBatteryTelemetryLocked(c, &batResp);
+      if (batResp.OtgActive) {
+        if (MtkMusb20HostRecoverSession(&c->Ops, &c->Core)) {
+          return FALSE;
+        }
+      } else if (batResp.StatusOk && batResp.DenyReason == MTK_BAT_OTG_ALLOW) {
+        (void)CallBtUsbDrvbus(c, MTK_BT6631_DRVBUS_OP_HIGH, NULL);
+        bst = CallBatteryOtgIoctl(MTK_BAT_OTG_OP_ENABLE_5V, &batResp);
+        if (NT_SUCCESS(bst)) {
+          SyncBatteryTelemetryLocked(c, &batResp);
+          if (batResp.StatusOk && batResp.DenyReason == MTK_BAT_OTG_ALLOW) {
+            WinUsbDelayUs(c, 35000u);
+            if (MtkMusb20HostRecoverSession(&c->Ops, &c->Core)) {
+              return FALSE;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* Retries exhausted or hard battery safety deny: full Host + 5V + DRVBUS teardown */
+  c->Core.vbus_error = 1u;
+  SafeHostDisableLocked(c, comps, compCount, maxComp);
+  return TRUE;
+}
+
 static VOID ServiceInterruptSlotsLocked(PMTK_MUSB20_CTRL_CTX c, MTK_MUSB20_PENDING_COMP *comps, ULONG *compCount) {
   ULONG idx, abortMask = 0u;
   ULONG maxComp = MTK_MUSB20_MAX_INT_SLOTS * 2u;
@@ -783,13 +829,7 @@ static VOID NTAPI EvtPollWorkItem(WDFWORKITEM WorkItem) {
   if (c->Running && c->Core.host_active) {
     (void)MtkMusb20HostPollEvents(&c->Ops, &c->Core);
     if (c->Core.vbus_error && c->Otg5vActive) {
-      MTK_BAT_USB_OTG_RESP r;
-      (void)MtkMusb20HostStop(&c->Ops, &c->Core);
-      if (NT_SUCCESS(CallBatteryOtgIoctl(MTK_BAT_OTG_OP_DISABLE_5V, &r))) {
-        SyncBatteryTelemetryLocked(c, &r);
-      } else {
-        c->Otg5vActive = 0u;
-      }
+      (void)HandleVbusErrorLocked(c, comps, &compCount, MTK_MUSB20_MAX_INT_SLOTS * 2u);
     }
     ServiceInterruptSlotsLocked(c, comps, &compCount);
     portChanged = HasPortChangeBits(&c->Core);
@@ -893,22 +933,20 @@ static VOID NTAPI EvtDeferredWorkItem(WDFWORKITEM WorkItem) {
     if (c->UcxController) UcxControllerResetComplete(c->UcxController, &info);
   } else if (w->OpKind == MTK_MUSB20_OP_POLL_TICK) {
     int changed = 0;
+    MTK_MUSB20_PENDING_COMP comps[MTK_MUSB20_MAX_INT_SLOTS * 2u];
+    ULONG compCount = 0u, ci;
     WdfWaitLockAcquire(c->HwLock, NULL);
     if (c->Running && c->Core.host_active) {
       changed = MtkMusb20HostPollEvents(&c->Ops, &c->Core);
       (void)MtkMusb20HostProbeReadOnly(&c->Ops, &c->LastProbe);
       if (c->Core.vbus_error && c->Otg5vActive) {
-        MTK_BAT_USB_OTG_RESP r;
-        (void)MtkMusb20HostStop(&c->Ops, &c->Core);
-        if (NT_SUCCESS(CallBatteryOtgIoctl(MTK_BAT_OTG_OP_DISABLE_5V, &r))) {
-          SyncBatteryTelemetryLocked(c, &r);
-        } else {
-          c->Otg5vActive = 0u;
+        if (HandleVbusErrorLocked(c, comps, &compCount, MTK_MUSB20_MAX_INT_SLOTS * 2u)) {
+          changed = 1;
         }
-        changed = 1;
       }
     }
     WdfWaitLockRelease(c->HwLock);
+    for (ci = 0u; ci < compCount; ++ci) WdfRequestComplete(comps[ci].Request, comps[ci].Status);
     if (changed) CompletePendingRootHubInterrupt(c);
   }
 
@@ -1093,6 +1131,8 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
               WinUsbWrite32(c, MTK_MUSB20_BANK_MUSB, MTK_MUSB20_L1INTM, MTK_MUSB20_L1_HOST_IRQ_MASK);
               if (c->PollTimer) WdfTimerStart(c->PollTimer, WDF_REL_TIMEOUT_IN_MS(MTK_MUSB20_POLL_MS));
               c->TypecDetachDebounce = 0u;
+              c->VbusErrRetryCount   = 0u;
+              c->SourceStableTicks   = 0u;
               c->AutoAttachCount++;
               portChanged = TRUE;
             } else {
@@ -1117,24 +1157,58 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
     }
   } else if (c->Aw.role == MTK_AW35615_ROLE_SOURCE) {
     /* Active Auto-OTG Host: verify Battery still supplies 5V and Sink Rd still attached */
-    if (!c->Core.host_active || (haveBat && !batResp.OtgActive && c->Otg5vActive)) {
+    BOOLEAN recoveredOtg = FALSE;
+    if (c->Core.host_active && haveBat && !batResp.OtgActive && c->Otg5vActive &&
+        batResp.StatusOk && batResp.DenyReason == MTK_BAT_OTG_ALLOW && c->VbusErrRetryCount < 2u) {
+      MTK_BAT_USB_OTG_RESP reResp;
+      c->VbusErrRetryCount++;
+      c->SourceStableTicks = 0u;
+      (void)CallBtUsbDrvbus(c, MTK_BT6631_DRVBUS_OP_HIGH, NULL);
+      if (NT_SUCCESS(CallBatteryOtgIoctl(MTK_BAT_OTG_OP_ENABLE_5V, &reResp))) {
+        SyncBatteryTelemetryLocked(c, &reResp);
+        if (reResp.StatusOk && reResp.DenyReason == MTK_BAT_OTG_ALLOW) {
+          WinUsbDelayUs(c, 35000u);
+          if (MtkMusb20HostRecoverSession(&c->Ops, &c->Core)) {
+            recoveredOtg = TRUE;
+          }
+        }
+      }
+    }
+
+    if (!recoveredOtg && (!c->Core.host_active || (haveBat && !batResp.OtgActive && c->Otg5vActive))) {
       SafeHostDisableLocked(c, comps, &compCount, MTK_MUSB20_MAX_INT_SLOTS * 2u);
       (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
-      c->TypecCooldownTicks = 2u;
+      c->TypecCooldownTicks = 3u; /* 750 ms VBUS discharge before DRP */
+      c->VbusErrRetryCount  = 0u;
+      c->SourceStableTicks  = 0u;
       c->AutoDetachCount++;
       portChanged = TRUE;
     } else {
-      int att = MtkAw35615CheckSourceAttached(&c->AwIo, &c->Aw);
+      int att;
+      ULONG detachThresh;
+      if (c->Core.host_active && c->Otg5vActive && !c->Core.vbus_error) {
+        c->SourceStableTicks++;
+        if (c->SourceStableTicks >= 8u) { /* 2 s continuous stable OTG -> clear retry budget */
+          c->VbusErrRetryCount = 0u;
+          c->SourceStableTicks = 8u;
+        }
+      }
+      att = MtkAw35615CheckSourceAttached(&c->AwIo, &c->Aw);
+      /* Active USB device tolerates up to 1.5 s of CC noise/phone DRP glitch;
+       * disconnected/idle port detaches cleanly after 750 ms. */
+      detachThresh = c->Core.port_connected ? 6u : 3u;
       if (att == 1) {
         c->TypecDetachDebounce = 0u;
       } else if (att == 0) {
         c->TypecDetachDebounce++;
-        if (c->TypecDetachDebounce >= 2u) {
-          /* Confirmed physical unplug (~500 ms CC Open): clean Host & 5V teardown */
+        if (c->TypecDetachDebounce >= detachThresh) {
+          /* Confirmed physical unplug: clean Host & 5V teardown */
           SafeHostDisableLocked(c, comps, &compCount, MTK_MUSB20_MAX_INT_SLOTS * 2u);
           (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
           c->TypecDetachDebounce = 0u;
-          c->TypecCooldownTicks = 2u; /* 500 ms VBUS discharge before DRP */
+          c->TypecCooldownTicks  = 3u; /* 750 ms VBUS discharge before DRP */
+          c->VbusErrRetryCount   = 0u;
+          c->SourceStableTicks   = 0u;
           c->AutoDetachCount++;
           portChanged = TRUE;
         }
@@ -2356,6 +2430,8 @@ static VOID NTAPI EvtControlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
       if (NT_SUCCESS(st)) {
         if (MtkMusb20HostStart(&c->Ops, &c->Core) != 0) {
           c->NextUsbAddr = 1u;
+          c->VbusErrRetryCount = 0u;
+          c->SourceStableTicks = 0u;
           WinUsbDelayUs(c, 50000u); /* 50 ms settle for device pull-up detection */
           (void)MtkMusb20HostPollEvents(&c->Ops, &c->Core);
           WinUsbWrite32(c, MTK_MUSB20_BANK_MUSB, MTK_MUSB20_L1INTM, MTK_MUSB20_L1_HOST_IRQ_MASK);

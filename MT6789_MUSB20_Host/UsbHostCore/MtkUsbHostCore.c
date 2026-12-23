@@ -273,7 +273,15 @@ int MtkMusb20HostStart(const MTK_MUSB20_HOST_OPS *ops, MTK_MUSB20_HOST_STATE *st
   p_w32(ops, MTK_MUSB20_TPHY_U2PHYDTM1, dtm1);
   st->phy_switched = 1u;
 
-  /* 7. Enable EP2..7 RX interrupts + root hub events (caller enables L1INTM_HOST_IRQ_MASK when ready) */
+  /* Wait 10 ms and clear any transient startup inrush VBUSERROR/BABBLE before unmasking IRQs */
+  udelay(ops, 10000u);
+  m_w8(ops, MTK_MUSB20_INTRUSB, (uint8_t)(MTK_MUSB20_INTR_VBUSERROR | MTK_MUSB20_INTR_BABBLE));
+  devctl = m_r8(ops, MTK_MUSB20_DEVCTL);
+  if ((devctl & MTK_MUSB20_DEVCTL_SESSION) == 0u) {
+    m_w8(ops, MTK_MUSB20_DEVCTL, (uint8_t)(devctl | MTK_MUSB20_DEVCTL_SESSION));
+  }
+
+  /* 7. Enable EP2..11 RX interrupts + root hub events (caller enables L1INTM_HOST_IRQ_MASK when ready) */
   m_w16(ops, MTK_MUSB20_INTRRXE, MTK_MUSB20_INTRRXE_SLOTS);
   m_w8(ops, MTK_MUSB20_INTRUSBE, (uint8_t)(MTK_MUSB20_INTR_CONNECT | MTK_MUSB20_INTR_DISCONNECT |
                                           MTK_MUSB20_INTR_BABBLE | MTK_MUSB20_INTR_VBUSERROR));
@@ -363,6 +371,12 @@ int MtkMusb20HostPollEvents(const MTK_MUSB20_HOST_OPS *ops, MTK_MUSB20_HOST_STAT
   }
   if ((intr & MTK_MUSB20_INTR_BABBLE) != 0u) {
     st->error_count++;
+    if ((devctl & MTK_MUSB20_DEVCTL_SESSION) == 0u) {
+      st->vbus_error = 1u;
+    }
+  }
+  if ((devctl & MTK_MUSB20_DEVCTL_SESSION) == 0u) {
+    st->vbus_error = 1u;
   }
   if ((intr & MTK_MUSB20_INTR_CONNECT) != 0u ||
       (!st->port_connected && ((devctl & (MTK_MUSB20_DEVCTL_FSDEV | MTK_MUSB20_DEVCTL_LSDEV)) != 0u) &&
@@ -425,6 +439,31 @@ int MtkMusb20HostPortReset(const MTK_MUSB20_HOST_OPS *ops, MTK_MUSB20_HOST_STATE
   else st->port_speed = MTK_MUSB20_SPD_FULL;
   record_host_evt(st, 0u, devctl, pwr, 1u, st->port_connected);
   return 1;
+}
+
+int MtkMusb20HostRecoverSession(const MTK_MUSB20_HOST_OPS *ops, MTK_MUSB20_HOST_STATE *st) {
+  uint8_t devctl, intr;
+  if (!ops_valid(ops) || !st || !st->host_active) return 0;
+
+  /* Stock Linux musb_stage0_irq vbuserr_retry pattern:
+   * Clear latched VBUSERROR/BABBLE, re-assert DEVCTL.SESSION, and verify VBUS recovered. */
+  m_w8(ops, MTK_MUSB20_INTRUSB, (uint8_t)(MTK_MUSB20_INTR_VBUSERROR | MTK_MUSB20_INTR_BABBLE));
+  devctl = m_r8(ops, MTK_MUSB20_DEVCTL);
+  m_w8(ops, MTK_MUSB20_DEVCTL, (uint8_t)(devctl | MTK_MUSB20_DEVCTL_SESSION));
+  udelay(ops, 20000u);
+
+  intr   = m_r8(ops, MTK_MUSB20_INTRUSB);
+  devctl = m_r8(ops, MTK_MUSB20_DEVCTL);
+  if ((intr & MTK_MUSB20_INTR_VBUSERROR) != 0u) {
+    m_w8(ops, MTK_MUSB20_INTRUSB, MTK_MUSB20_INTR_VBUSERROR);
+  }
+  if ((devctl & MTK_MUSB20_DEVCTL_SESSION) != 0u && (intr & MTK_MUSB20_INTR_VBUSERROR) == 0u) {
+    st->vbus_error = 0u;
+    record_host_evt(st, (uint8_t)(intr & (uint8_t)~MTK_MUSB20_INTR_SOF),
+                    devctl, m_r8(ops, MTK_MUSB20_POWER), st->port_connected, st->port_connected);
+    return 1;
+  }
+  return 0;
 }
 
 /* ==================== 4. EP0 Control & EP1 Bulk PIO Engines ==================== */

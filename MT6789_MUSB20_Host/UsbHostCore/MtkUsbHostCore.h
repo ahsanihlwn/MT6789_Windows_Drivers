@@ -177,6 +177,7 @@ int MtkMusb20HostStart(const MTK_MUSB20_HOST_OPS *ops, MTK_MUSB20_HOST_STATE *st
 int MtkMusb20HostStop(const MTK_MUSB20_HOST_OPS *ops, MTK_MUSB20_HOST_STATE *st);
 int MtkMusb20HostPollEvents(const MTK_MUSB20_HOST_OPS *ops, MTK_MUSB20_HOST_STATE *st);
 int MtkMusb20HostPortReset(const MTK_MUSB20_HOST_OPS *ops, MTK_MUSB20_HOST_STATE *st);
+int MtkMusb20HostRecoverSession(const MTK_MUSB20_HOST_OPS *ops, MTK_MUSB20_HOST_STATE *st);
 
 typedef enum _MTK_MUSB20_INT_POLL_RESULT {
   MTK_MUSB20_INT_WAIT  = 0,

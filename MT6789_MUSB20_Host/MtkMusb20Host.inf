@@ -8,7 +8,7 @@ Class       = USB
 ClassGuid   = {36fc9e60-c465-11cf-8056-444553540000}
 Provider    = %ManufacturerName%
 CatalogFile = MtkMusb20Host.cat
-DriverVer   = 12/21/2026,0.1.0.11
+DriverVer   = 12/23/2026,0.1.0.12
 PnpLockdown = 1
 
 [DestinationDirs]
