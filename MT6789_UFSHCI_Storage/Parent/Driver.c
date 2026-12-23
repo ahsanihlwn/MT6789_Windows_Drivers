@@ -416,8 +416,10 @@ NTSTATUS CreateChild(WDFCHILDLIST List,PWDF_CHILD_IDENTIFICATION_DESCRIPTION_HEA
   UNREFERENCED_PARAMETER(Id);RtlInitUnicodeString(&Text,L"MTKUFSHCI\\USERDATAWRITABLE");S=WdfPdoInitAssignDeviceID(Init,&Text);if(!NT_SUCCESS(S)) return S;
   S=WdfPdoInitAddHardwareID(Init,&Text);if(!NT_SUCCESS(S)) return S;
   RtlInitUnicodeString(&Text,L"0000");S=WdfPdoInitAssignInstanceID(Init,&Text);if(!NT_SUCCESS(S)) return S;
+  WdfDeviceInitSetPowerNotPageable(Init);
   WDF_OBJECT_ATTRIBUTES_INIT(&A);A.ExecutionLevel=WdfExecutionLevelPassive;S=WdfDeviceCreate(&Init,&A,&Child);if(!NT_SUCCESS(S)) return S;
   WdfDeviceSetSpecialFileSupport(Child,WdfSpecialFileBoot,TRUE);
+  WdfDeviceSetSpecialFileSupport(Child,WdfSpecialFilePaging,TRUE);
   RtlZeroMemory(&Api,sizeof(Api));Api.Header.Size=sizeof(Api);Api.Header.Version=MTK_UFSHCI_INTERFACE_VERSION;Api.Header.Context=Parent;Api.Header.InterfaceReference=Ref;Api.Header.InterfaceDereference=Unref;
   Api.GetWindowInfo=Info;Api.ReadRelativeBlocks=Relative;Api.WriteRelativeBlocks=WriteRelative;Api.LatchWriteFault=LatchWriteFault;WDF_QUERY_INTERFACE_CONFIG_INIT(&Q,(PINTERFACE)&Api,&MtkUfshciWindowInterfaceGuid,NULL);return WdfDeviceAddQueryInterface(Child,&Q);
 }
@@ -427,7 +429,8 @@ NTSTATUS Add(WDFDRIVER Driver,PWDFDEVICE_INIT Init) {
   WDF_CHILD_LIST_CONFIG_INIT(&C,sizeof(CHILD_ID),CreateChild);C.EvtChildListScanForChildren=Scan;WdfFdoInitSetDefaultChildListConfig(Init,&C,WDF_NO_OBJECT_ATTRIBUTES);
   WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&P);P.EvtDevicePrepareHardware=Prepare;P.EvtDeviceReleaseHardware=Release;P.EvtDeviceD0Entry=D0Entry;P.EvtDeviceD0Exit=D0Exit;P.EvtDeviceQueryStop=QueryStop;P.EvtDeviceQueryRemove=QueryRemove;WdfDeviceInitSetPnpPowerEventCallbacks(Init,&P);
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&A,MTK_UFSHCI_BUS_DEVICE);A.ExecutionLevel=WdfExecutionLevelPassive;A.SynchronizationScope=WdfSynchronizationScopeNone;A.EvtCleanupCallback=Cleanup;
-  S=WdfDeviceCreate(&Init,&A,&Device);if(!NT_SUCCESS(S)) return S;D=Context(Device);D->Device=Device;WdfDeviceSetSpecialFileSupport(Device,WdfSpecialFileBoot,TRUE);ExInitializePushLock(&D->Gate);ExInitializeRundownProtection(&D->Calls);
+  WdfDeviceInitSetPowerNotPageable(Init);
+  S=WdfDeviceCreate(&Init,&A,&Device);if(!NT_SUCCESS(S)) return S;D=Context(Device);D->Device=Device;WdfDeviceSetSpecialFileSupport(Device,WdfSpecialFileBoot,TRUE);WdfDeviceSetSpecialFileSupport(Device,WdfSpecialFilePaging,TRUE);ExInitializePushLock(&D->Gate);ExInitializeRundownProtection(&D->Calls);
   {KIRQL Irql;KeAcquireSpinLock(&gRoBusLock,&Irql);gRoActiveBus=D;KeReleaseSpinLock(&gRoBusLock,Irql);}
   /* Optional non-fatal read-only allowlisted partition interface; never blocks boot. */
   CreateRoControlDevice(Driver);
