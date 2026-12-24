@@ -249,8 +249,14 @@ int MtkAw35615EnterSourceRp(const MTK_AW35615_IO *io,
     return 0;
   }
 
-  if (!AwW(io, st, AW35615_REG_MEASURE, 0x25u)) return 0;
+  /* Drop advertised Source Rp from 1.5A (180 uA) to Default USB 500 mA (80 uA)
+   * BEFORE enabling 5V VBUS so USB-C phones cap charging draw <= 500 mA during
+   * large data transfers instead of tripping SC89890H 1.2A BOOST OCP or drooping Vbat!
+   * Under 80 uA, 5.1k Rd sits at ~0.41V (< 1.60V MDAC_VOPEN -> COMP=0 attached). */
+  if (!AwW(io, st, AW35615_REG_CONTROL0, AW35615_CTL0_HOST_CUR_USB500)) return 0;
+  if (!AwW(io, st, AW35615_REG_MEASURE, AW35615_MDAC_VOPEN_DEF)) return 0;
   if (!AwW(io, st, AW35615_REG_SWITCHES0, final_sw0)) return 0;
+  AwDelay(io, 500u);
   (void)AwR(io, st, AW35615_REG_STATUS0, &s0);
 
   st->role           = force_manual ? MTK_AW35615_ROLE_MANUAL_SRC : MTK_AW35615_ROLE_SOURCE;
@@ -270,7 +276,7 @@ int MtkAw35615CheckSourceAttached(const MTK_AW35615_IO *io, MTK_AW35615_STATE *s
     want_sw0 = (st->active_cc == 2u) ? 0xC8u : 0xC4u;
     if (AwR(io, st, AW35615_REG_SWITCHES0, &sw0) && AwR(io, st, AW35615_REG_MEASURE, &meas)) {
       if ((sw0 & 0xCCu) != want_sw0 || meas != AW35615_MDAC_VOPEN_DEF) {
-        (void)AwW(io, st, AW35615_REG_CONTROL0, AW35615_CTL0_HOST_CUR_DEF);
+        (void)AwW(io, st, AW35615_REG_CONTROL0, AW35615_CTL0_HOST_CUR_USB500);
         (void)AwW(io, st, AW35615_REG_MEASURE, AW35615_MDAC_VOPEN_DEF);
         (void)AwW(io, st, AW35615_REG_SWITCHES0, want_sw0);
         AwDelay(io, 500u);

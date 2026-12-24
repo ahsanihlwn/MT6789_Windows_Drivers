@@ -48,11 +48,15 @@ extern "C" {
 #define AW35615_TOGSS_AUDIO_ACC 0x07u /* Ra on both CC1 & CC2 */
 
 /* Source CC termination decode (under verified silicon Rp 1.5A / 180 uA):
- *   CONTROL0 = 0x28 (INT_MASK=1 | HOST_CUR=10b = 180 uA / 1.5A; verified live on P13001L silicon)
- *   MDAC 0x25 = 1.60 V (vOpen), MDAC 0x09 = 0.42 V (vRd vs vRa under 180 uA). */
-#define AW35615_CTL0_HOST_CUR_DEF 0x28u
-#define AW35615_MDAC_VOPEN_DEF    0x25u
-#define AW35615_MDAC_VRD_DEF      0x09u
+ *   CONTROL0 = 0x28 (INT_MASK=1 | HOST_CUR=10b = 180 uA / 1.5A; used for DRP & Rd/Ra sense)
+ *   CONTROL0 = 0x24 (INT_MASK=1 | HOST_CUR=01b = 80 uA / Default USB 500 mA; advertised once
+ *                    Source role is locked so USB-C phones stay safely under SC89890H 1.2A OCP!)
+ *   MDAC 0x25 = 1.60 V (vOpen: works for both 180uA Rd ~0.92V and 80uA Rd ~0.41V),
+ *   MDAC 0x09 = 0.42 V (vRd vs vRa under 180 uA). */
+#define AW35615_CTL0_HOST_CUR_DEF    0x28u
+#define AW35615_CTL0_HOST_CUR_USB500 0x24u
+#define AW35615_MDAC_VOPEN_DEF       0x25u
+#define AW35615_MDAC_VRD_DEF         0x09u
 
 #define AW35615_TERM_OPEN       0u
 #define AW35615_TERM_RA         1u

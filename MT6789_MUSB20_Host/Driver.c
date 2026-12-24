@@ -1049,8 +1049,9 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
     if (c->TypecManualPollDiv >= 4u) {
       c->TypecManualPollDiv = 0u;
       if (NT_SUCCESS(CallBatteryOtgIoctl(MTK_BAT_OTG_OP_STATUS, &batResp))) {
+        ULONG prevOtg5v = c->Otg5vActive;
         SyncBatteryTelemetryLocked(c, &batResp);
-        if (c->Otg5vActive && !batResp.OtgActive && c->Core.host_active) {
+        if (prevOtg5v && !batResp.OtgActive && c->Core.host_active) {
           SafeHostDisableLocked(c, comps, &compCount, MTK_MUSB20_MAX_INT_SLOTS * 2u);
           c->ManualHostMode = 0u;
           portChanged = TRUE;
@@ -1063,13 +1064,19 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
     return;
   }
 
-  /* Query Battery safety/VBUS snapshot first (GOLDEN 0.1.0.23) */
-  if (NT_SUCCESS(CallBatteryOtgIoctl(MTK_BAT_OTG_OP_STATUS, &batResp))) {
-    haveBat = TRUE;
-    SyncBatteryTelemetryLocked(c, &batResp);
-    if (!batResp.OtgActive && !c->Otg5vActive &&
-        (batResp.VbusGd || batResp.VbusMv >= 4000u)) {
-      extVbus = 1u;
+  /* Query Battery safety/VBUS snapshot first (GOLDEN 0.1.0.23).
+   * CRITICAL: Save prevOtg5v BEFORE SyncBatteryTelemetryLocked overwrites c->Otg5vActive,
+   * otherwise !batResp.OtgActive && c->Otg5vActive below can NEVER trigger when Battery
+   * cuts 5V boost on OCP or Vbat droop! */
+  {
+    ULONG prevOtg5v = c->Otg5vActive;
+    if (NT_SUCCESS(CallBatteryOtgIoctl(MTK_BAT_OTG_OP_STATUS, &batResp))) {
+      haveBat = TRUE;
+      SyncBatteryTelemetryLocked(c, &batResp);
+      if (!batResp.OtgActive && !prevOtg5v &&
+          (batResp.VbusGd || batResp.VbusMv >= 4000u)) {
+        extVbus = 1u;
+      }
     }
   }
 
@@ -1169,9 +1176,12 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
       }
     }
   } else if (c->Aw.role == MTK_AW35615_ROLE_SOURCE) {
-    /* Active Auto-OTG Host: verify Battery still supplies 5V and Sink Rd still attached */
+    /* Active Auto-OTG Host: verify Battery still supplies 5V and Sink Rd still attached.
+     * In ROLE_SOURCE we ALWAYS require batResp.OtgActive == 1; if SC89890H dropped 5V
+     * boost (transient OCP / Vbat dip), either recover 5V cleanly when Battery allows
+     * OR tear down back to Sink Rd + cooldown -> DRP so HostActive=1/Otg5V=0 never wedges! */
     BOOLEAN recoveredOtg = FALSE;
-    if (c->Core.host_active && haveBat && !batResp.OtgActive && c->Otg5vActive &&
+    if (c->Core.host_active && haveBat && !batResp.OtgActive &&
         batResp.StatusOk && batResp.DenyReason == MTK_BAT_OTG_ALLOW && c->VbusErrRetryCount < 3u) {
       MTK_BAT_USB_OTG_RESP reResp;
       c->VbusErrRetryCount++;
@@ -1188,10 +1198,10 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
       }
     }
 
-    if (!recoveredOtg && (!c->Core.host_active || (haveBat && !batResp.OtgActive && c->Otg5vActive))) {
+    if (!recoveredOtg && (!c->Core.host_active || (haveBat && !batResp.OtgActive))) {
       SafeHostDisableLocked(c, comps, &compCount, MTK_MUSB20_MAX_INT_SLOTS * 2u);
       (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
-      c->TypecCooldownTicks = 3u; /* 750 ms VBUS discharge before DRP */
+      c->TypecCooldownTicks = 4u; /* 1.0s VBUS discharge + Vbat recovery before DRP */
       c->VbusErrRetryCount  = 0u;
       c->SourceStableTicks  = 0u;
       c->AutoDetachCount++;
@@ -2355,14 +2365,13 @@ static void SafeHostDisableLocked(PMTK_MUSB20_CTRL_CTX c,
     (void)MtkMusb20HostStop(&c->Ops, &c->Core);
   }
   DrainAllPendingIntUrbsLocked(c, comps, compCount, maxComp);
-  /* Exact stock sc8989x_set_otg(0) order: lower GPIO 86 DRVBUS LOW before REG03 OTG=0 */
+  /* Exact stock sc8989x_set_otg(0) order: lower GPIO 86 DRVBUS LOW before REG03 OTG=0.
+   * Always issue DISABLE_5V unconditionally so SC89890H boost + OtgLeaseActive stay synced. */
   (void)CallBtUsbDrvbus(c, MTK_BT6631_DRVBUS_OP_LOW, NULL);
-  if (c->Otg5vActive) {
-    if (NT_SUCCESS(CallBatteryOtgIoctl(MTK_BAT_OTG_OP_DISABLE_5V, &r))) {
-      SyncBatteryTelemetryLocked(c, &r);
-    } else {
-      c->Otg5vActive = 0u;
-    }
+  if (NT_SUCCESS(CallBatteryOtgIoctl(MTK_BAT_OTG_OP_DISABLE_5V, &r))) {
+    SyncBatteryTelemetryLocked(c, &r);
+  } else {
+    c->Otg5vActive = 0u;
   }
   RtlZeroMemory(&c->LastMsc, sizeof(c->LastMsc));
   c->LastMscVidPid = 0u;
@@ -2783,6 +2792,13 @@ static NTSTATUS NTAPI EvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE T
   WdfWaitLockRelease(c->HwLock);
 
   for (ci = 0u; ci < compCount; ++ci) WdfRequestComplete(comps[ci].Request, comps[ci].Status);
+  /* Complete any pending USBHUB3 RootHub interrupt IRP so PnP remove/restart never hangs */
+  if (c->RootHubIntQueue) {
+    WDFREQUEST rhReq = NULL;
+    while (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(c->RootHubIntQueue, &rhReq)) && rhReq) {
+      WdfRequestComplete(rhReq, STATUS_CANCELLED);
+    }
+  }
   if (c->TypecWorkItem) WdfWorkItemFlush(c->TypecWorkItem);
   if (c->PollWorkItem)  WdfWorkItemFlush(c->PollWorkItem);
   return STATUS_SUCCESS;

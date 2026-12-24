@@ -738,8 +738,8 @@ MTK_MUSB20_XFER_STATUS MtkMusb20HostBulkTransferEx(const MTK_MUSB20_HOST_OPS *op
       }
       m_w16(ops, MTK_MUSB20_TXCSR, MTK_MUSB20_TXCSR_H_ISSUE);
 
-      /* Fast 2ms poll + up to 3000ms yield-friendly wait (NAND flash erase/write!) */
-      for (tries = 0u; tries < 3200u; ++tries) {
+      /* Fast 2ms poll + up to 6000ms yield-friendly wait (phone MTP / NAND flash flush!) */
+      for (tries = 0u; tries < 6200u; ++tries) {
         uint16_t intr = m_r16(ops, MTK_MUSB20_INTRTX);
         if ((intr & (1u << host_ep)) != 0u) {
           m_w16(ops, MTK_MUSB20_INTRTX, (uint16_t)(1u << host_ep));
@@ -757,7 +757,7 @@ MTK_MUSB20_XFER_STATUS MtkMusb20HostBulkTransferEx(const MTK_MUSB20_HOST_OPS *op
         }
         udelay(ops, (tries < 200u) ? 10u : 1000u);
       }
-      if (tries >= 3200u) {
+      if (tries >= 6200u) {
         m_w16(ops, MTK_MUSB20_TXCSR, MTK_MUSB20_TXCSR_FLUSHFIFO);
         m_w16(ops, MTK_MUSB20_TXCSR, 0u);
         st->error_count++;
@@ -796,7 +796,7 @@ MTK_MUSB20_XFER_STATUS MtkMusb20HostBulkTransferEx(const MTK_MUSB20_HOST_OPS *op
       set_mtk_toggle(ops, MTK_MUSB20_RXTOG, host_ep, tog);
       m_w16(ops, MTK_MUSB20_RXCSR, MTK_MUSB20_RXCSR_H_REQPKT);
 
-      for (tries = 0u; tries < 3200u; ++tries) {
+      for (tries = 0u; tries < 6200u; ++tries) {
         uint16_t intr = m_r16(ops, MTK_MUSB20_INTRRX);
         if ((intr & (1u << host_ep)) != 0u) {
           m_w16(ops, MTK_MUSB20_INTRRX, (uint16_t)(1u << host_ep));
@@ -815,7 +815,7 @@ MTK_MUSB20_XFER_STATUS MtkMusb20HostBulkTransferEx(const MTK_MUSB20_HOST_OPS *op
         }
         udelay(ops, (tries < 200u) ? 10u : 1000u);
       }
-      if (tries >= 3200u) {
+      if (tries >= 6200u) {
         m_w16(ops, MTK_MUSB20_RXCSR, 0u);
         m_w16(ops, MTK_MUSB20_RXCSR, MTK_MUSB20_RXCSR_FLUSHFIFO);
         m_w16(ops, MTK_MUSB20_RXCSR, 0u);
