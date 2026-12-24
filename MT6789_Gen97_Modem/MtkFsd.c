@@ -2195,6 +2195,14 @@ static int MaybeAutoReleaseModem(HANDLE h) {
   uint32_t waitTry;
   int haveTel = 0;
   if (gNoRelease) return 1;
+  if (!gForceNoUfs && !gUfsActive) {
+    /* NEVER release MD1 before physical UFS RO ext4 (nvdata/protect1/protect2) is ready,
+     * otherwise MD1 boots with empty NVRAM (IMEI=(none), SIM=SimNotInserted). */
+    if (!InitUfsRoVolumes()) {
+      WriteStr("mtkfsd: waiting for physical UFS RO volumes before releasing MD1...\r\n");
+      return 0;
+    }
+  }
 
   /* Wait patiently on cold boot/restart for MtkGen97Modem PrepareHardware + MbbCx
    * adapter creation (Running=1, Adapter=1). On fast Windows reboots, the control
@@ -2214,8 +2222,17 @@ static int MaybeAutoReleaseModem(HANDLE h) {
     }
     haveTel = 1;
     if (gTel.MdReleased) {
-      WriteStr("mtkfsd: MD1 already released; attaching to live CCCI_FS.\r\n");
-      return 1;
+      if (gTel.Hs2Received && gTel.LastError == 0u) {
+        WriteStr("mtkfsd: MD1 already released & healthy; attaching to live CCCI_FS.\r\n");
+        return 1;
+      }
+      /* MD1 was released before mtkfsd attached and stalled pre-HS2 or hit an exception -> re-release cleanly! */
+      WriteStr("mtkfsd: MD1 already released but pre-HS2/faulted; re-releasing cleanly...\r\n");
+      if (DeviceIoControl(h, IOCTL_MTK_GEN97MD_RELEASE_MODEM, NULL, 0, NULL, 0, &ret, NULL)) {
+        WriteStr("mtkfsd: MD1 re-released cleanly; entering CCCI_FS server loop.\r\n");
+        return 1;
+      }
+      return 0;
     }
     if (gTel.Running && gTel.AdapterCreated) {
       break;
@@ -2239,7 +2256,7 @@ void mainCRTStartup(void) {
   static MTK_GEN97MD_FS_PKT gReq;
   static uint8_t gFullResp[MTK_MD_FSD_STREAM_CAP];
   const char *cmd = GetCommandLineA();
-  HANDLE h;
+  HANDLE h, hMutex = NULL;
   DWORD ret = 0;
 
   if (HasFlag(cmd, "--selftest")) {
@@ -2261,13 +2278,21 @@ void mainCRTStartup(void) {
   ParsePathFlag(cmd, "--ro-root", gRoRoot, sizeof(gRoRoot));
   ParsePathFlag(cmd, "--overlay", gOverlay, sizeof(gOverlay));
 
+  /* Guarantee single live daemon instance across AtStartup + AtLogOn + SetupComplete triggers */
+  hMutex = CreateMutexA(NULL, FALSE, "Global\\SanMtkFsdSingleton");
+  if (hMutex != NULL && GetLastError() == ERROR_ALREADY_EXISTS) {
+    CloseHandle(hMutex);
+    WriteStr("mtkfsd: another instance is already running; exiting cleanly.\r\n");
+    ExitProcess(0);
+  }
+
   EnsureParentDirs(gOverlay);
   CreateDirectoryA(gOverlay, NULL);
 
-  /* Wait up to 15s on cold boot for MtkUfshciBus read-only UFS interface to initialize. */
+  /* Wait up to 90s on first boot / cold boot for MtkUfshciBus read-only UFS interface to initialize. */
   if (!gForceNoUfs) {
     uint32_t ufsTry;
-    for (ufsTry = 0u; ufsTry < 60u && !InitUfsRoVolumes(); ++ufsTry) {
+    for (ufsTry = 0u; ufsTry < 360u && !InitUfsRoVolumes(); ++ufsTry) {
       Sleep(250);
     }
   }
@@ -2277,7 +2302,10 @@ void mainCRTStartup(void) {
   for (;;) {
     if (h == INVALID_HANDLE_VALUE) {
       if (!gForceNoUfs && !gUfsActive) {
-        (void)InitUfsRoVolumes();
+        if (!InitUfsRoVolumes()) {
+          Sleep(500);
+          continue;
+        }
       }
       h = CreateFileA(MTK_GEN97MD_USER_DEVICE_PATH, GENERIC_READ | GENERIC_WRITE,
                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
@@ -2296,6 +2324,10 @@ void mainCRTStartup(void) {
     {
       uint32_t idleSpins = 0u;
       uint32_t releaseCheckTicks = 0u;
+      uint32_t stuckNoHs2Checks = 0u;
+      uint32_t stuckErrChecks = 0u;
+      uint32_t stuckNoImeiChecks = 0u;
+      uint32_t autoRecoverCount = 0u;
       for (;;) {
         gReq.Len = 0u;
         if (DeviceIoControl(h, IOCTL_MTK_GEN97MD_POLL_FS_REQ, NULL, 0, &gReq, sizeof(gReq), &ret, NULL)) {
@@ -2304,6 +2336,7 @@ void mainCRTStartup(void) {
             uint32_t full_req_len = 0u, full_resp_len = 0u;
             idleSpins = 0u;
             releaseCheckTicks = 0u;
+            stuckNoHs2Checks = 0u;
             if (ReassembleFsRx(gReq.Data, gReq.Len, &full_req, &full_req_len)) {
               if (HandleFsPacket(full_req, full_req_len, gFullResp, sizeof(gFullResp), &full_resp_len) &&
                   full_resp_len >= 20u) {
@@ -2333,13 +2366,59 @@ void mainCRTStartup(void) {
           Sleep(1);
         } else {
           Sleep(15);
-          /* Periodically verify MD1 was released (handles late PnP start / post-BSOD recovery). */
+          /* Periodically verify MD1 health (~3s cadence): release late-starting PnP adapter
+           * and auto-recover boundedly if MD1 stalls pre-HS2, faults, or lacks IMEI on first boot. */
           if (!gNoRelease && ++releaseCheckTicks >= 200u) {
             releaseCheckTicks = 0u;
+            if (!gForceNoUfs && !gUfsActive) {
+              (void)InitUfsRoVolumes();
+              if (!gUfsActive) continue;
+            }
             ZeroMemLocal(&gTel, (uint32_t)sizeof(gTel));
             if (DeviceIoControl(h, IOCTL_MTK_GEN97MD_GET_TELEMETRY, NULL, 0, &gTel, sizeof(gTel), &ret, NULL) &&
-                ret >= sizeof(gTel) && gTel.Running && gTel.AdapterCreated && !gTel.MdReleased) {
-              (void)MaybeAutoReleaseModem(h);
+                ret >= sizeof(gTel) && gTel.Running && gTel.AdapterCreated) {
+              if (!gTel.MdReleased) {
+                stuckNoHs2Checks = 0u;
+                stuckErrChecks = 0u;
+                stuckNoImeiChecks = 0u;
+                (void)MaybeAutoReleaseModem(h);
+                idleSpins = 0u;
+              } else if (gTel.Hs2Received && gTel.LastError == 0u && gTel.Imei[0] != 0) {
+                stuckNoHs2Checks = 0u;
+                stuckErrChecks = 0u;
+                stuckNoImeiChecks = 0u;
+                autoRecoverCount = 0u;
+              } else if (!gTel.Hs2Received) {
+                stuckErrChecks = 0u;
+                stuckNoImeiChecks = 0u;
+                if (++stuckNoHs2Checks >= 5u && autoRecoverCount < 3u) {
+                  stuckNoHs2Checks = 0u;
+                  autoRecoverCount++;
+                  WriteStr("mtkfsd: MD1 stalled pre-HS2 for 15s; triggering automatic RELEASE_MODEM...\r\n");
+                  (void)DeviceIoControl(h, IOCTL_MTK_GEN97MD_RELEASE_MODEM, NULL, 0, NULL, 0, &ret, NULL);
+                  idleSpins = 0u;
+                }
+              } else if (gTel.LastError != 0u) {
+                stuckNoHs2Checks = 0u;
+                stuckNoImeiChecks = 0u;
+                if (++stuckErrChecks >= 3u && autoRecoverCount < 3u) {
+                  stuckErrChecks = 0u;
+                  autoRecoverCount++;
+                  WriteStr("mtkfsd: MD1 fault detected; triggering automatic RELEASE_MODEM...\r\n");
+                  (void)DeviceIoControl(h, IOCTL_MTK_GEN97MD_RELEASE_MODEM, NULL, 0, NULL, 0, &ret, NULL);
+                  idleSpins = 0u;
+                }
+              } else if (gTel.Imei[0] == 0) {
+                stuckNoHs2Checks = 0u;
+                stuckErrChecks = 0u;
+                if (++stuckNoImeiChecks >= 20u && autoRecoverCount < 3u) {
+                  stuckNoImeiChecks = 0u;
+                  autoRecoverCount++;
+                  WriteStr("mtkfsd: MD1 missing IMEI after 60s; triggering automatic RELEASE_MODEM...\r\n");
+                  (void)DeviceIoControl(h, IOCTL_MTK_GEN97MD_RELEASE_MODEM, NULL, 0, NULL, 0, &ret, NULL);
+                  idleSpins = 0u;
+                }
+              }
             }
           }
         }

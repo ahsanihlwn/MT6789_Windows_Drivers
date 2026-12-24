@@ -115,6 +115,8 @@ typedef struct _MTK_MUSB20_CTRL_CTX {
   ULONG              SourceStableTicks;
   ULONG              AutoAttachCount;
   ULONG              AutoDetachCount;
+  ULONG              IdleStopped;
+  ULONG              TypecNeedRearm;
 
   volatile LONG      IrqCount;
   volatile LONG      UcxUrbCount;
@@ -1106,8 +1108,19 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
 
   /* Step 4: Autonomous AW35615 DRP state machine */
   if (c->Aw.role == MTK_AW35615_ROLE_DRP_TOGGLE || c->Aw.role == MTK_AW35615_ROLE_UNKNOWN) {
-    MTK_AW35615_DRP_EVT ev = MtkAw35615PollDrp(&c->AwIo, &c->Aw, extVbus);
-    if (ev == MTK_AW35615_EVT_SINK_ATTACHED) {
+    MTK_AW35615_DRP_EVT ev;
+    if (c->TypecNeedRearm) {
+      if (MtkAw35615EnterDrpToggle(&c->AwIo, &c->Aw)) {
+        c->TypecNeedRearm = 0u;
+      } else {
+        WdfWaitLockRelease(c->HwLock);
+        return;
+      }
+    }
+    ev = MtkAw35615PollDrp(&c->AwIo, &c->Aw, extVbus);
+    if (ev == MTK_AW35615_EVT_IO_ERROR) {
+      c->TypecNeedRearm = 1u;
+    } else if (ev == MTK_AW35615_EVT_SINK_ATTACHED) {
       (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
       c->TypecDetachDebounce = 0u;
     } else if (ev == MTK_AW35615_EVT_SOURCE_ATTACHED) {
@@ -1159,7 +1172,7 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
     /* Active Auto-OTG Host: verify Battery still supplies 5V and Sink Rd still attached */
     BOOLEAN recoveredOtg = FALSE;
     if (c->Core.host_active && haveBat && !batResp.OtgActive && c->Otg5vActive &&
-        batResp.StatusOk && batResp.DenyReason == MTK_BAT_OTG_ALLOW && c->VbusErrRetryCount < 2u) {
+        batResp.StatusOk && batResp.DenyReason == MTK_BAT_OTG_ALLOW && c->VbusErrRetryCount < 3u) {
       MTK_BAT_USB_OTG_RESP reResp;
       c->VbusErrRetryCount++;
       c->SourceStableTicks = 0u;
@@ -1194,9 +1207,9 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
         }
       }
       att = MtkAw35615CheckSourceAttached(&c->AwIo, &c->Aw);
-      /* Active USB device tolerates up to 1.5 s of CC noise/phone DRP glitch;
+      /* Active USB device tolerates up to 2.0 s of CC noise/phone DRP glitch;
        * disconnected/idle port detaches cleanly after 750 ms. */
-      detachThresh = c->Core.port_connected ? 6u : 3u;
+      detachThresh = c->Core.port_connected ? 8u : 3u;
       if (att == 1) {
         c->TypecDetachDebounce = 0u;
       } else if (att == 0) {
@@ -2715,6 +2728,29 @@ static NTSTATUS NTAPI EvtDevicePrepareHardware(WDFDEVICE Device, WDFCMRESLIST Re
   return STATUS_SUCCESS;
 }
 
+static NTSTATUS NTAPI EvtDeviceSelfManagedIoInit(WDFDEVICE Device) {
+  PMTK_MUSB20_CTRL_CTX c = GetUsbCtrlCtx(Device);
+  if (c && !c->IdleStopped) {
+    /* Hold an S0 power reference so UCX/USBHUB3 S0-Idle never transitions this
+     * controller to D2/D3 and stops TypecTimer (ACPI\SANI000A has no _PRW wake
+     * GPE wired to AW35615 CC attach). System S5 shutdown/restart still cleanly
+     * runs EvtDeviceD0Exit -> SafeHostDisableLocked. */
+    NTSTATUS st = WdfDeviceStopIdle(Device, FALSE);
+    if (NT_SUCCESS(st)) {
+      c->IdleStopped = 1u;
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+static VOID NTAPI EvtDeviceSelfManagedIoCleanup(WDFDEVICE Device) {
+  PMTK_MUSB20_CTRL_CTX c = GetUsbCtrlCtx(Device);
+  if (c && c->IdleStopped) {
+    c->IdleStopped = 0u;
+    WdfDeviceResumeIdle(Device);
+  }
+}
+
 static NTSTATUS NTAPI EvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState) {
   PMTK_MUSB20_CTRL_CTX c = GetUsbCtrlCtx(Device);
   UNREFERENCED_PARAMETER(PreviousState);
@@ -2812,10 +2848,12 @@ static NTSTATUS NTAPI EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Devic
   if (!NT_SUCCESS(st)) return st;
 
   WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
-  pnp.EvtDevicePrepareHardware = EvtDevicePrepareHardware;
-  pnp.EvtDeviceReleaseHardware = EvtDeviceReleaseHardware;
-  pnp.EvtDeviceD0Entry         = EvtDeviceD0Entry;
-  pnp.EvtDeviceD0Exit          = EvtDeviceD0Exit;
+  pnp.EvtDevicePrepareHardware      = EvtDevicePrepareHardware;
+  pnp.EvtDeviceReleaseHardware      = EvtDeviceReleaseHardware;
+  pnp.EvtDeviceD0Entry              = EvtDeviceD0Entry;
+  pnp.EvtDeviceD0Exit               = EvtDeviceD0Exit;
+  pnp.EvtDeviceSelfManagedIoInit    = EvtDeviceSelfManagedIoInit;
+  pnp.EvtDeviceSelfManagedIoCleanup = EvtDeviceSelfManagedIoCleanup;
   WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
   WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, MTK_MUSB20_CTRL_CTX);
