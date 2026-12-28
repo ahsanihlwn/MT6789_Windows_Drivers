@@ -374,6 +374,38 @@ static VOID MtkCamDeviceRemove(IN PKSDEVICE Device, IN PIRP Irp) {
   }
 }
 
+static VOID MtkCamDeviceSetPower(
+    IN PKSDEVICE Device,
+    IN PIRP Irp,
+    IN DEVICE_POWER_STATE To,
+    IN DEVICE_POWER_STATE From) {
+  MTK_CAM_DEVICE_CTX *ctx = (MTK_CAM_DEVICE_CTX *)Device->Context;
+  ULONG i;
+  UNREFERENCED_PARAMETER(Irp);
+  UNREFERENCED_PARAMETER(From);
+  if (!ctx) return;
+
+  /* Modern Standby / D3 power-down: cleanly stop any active sensor stream and
+   * release 1 ms global timer boost so ISP6s never blocks DRIPS residency. */
+  if (To != PowerDeviceD0) {
+    MtkCamLock(ctx);
+    if (ctx->HwReady) {
+      for (i = 0; i < CAM_SENSOR_SLOT_COUNT; ++i) {
+        if (ctx->State.slot_powered[i] || ctx->State.slot_streaming[i]) {
+          MtkCamStopStream(&ctx->Ops, &ctx->State, i);
+        }
+      }
+    }
+    if (ctx->TimerBoostActive) {
+      ExSetTimerResolution(0, FALSE);
+      ctx->TimerBoostActive = FALSE;
+    }
+    ctx->ActivePinCtx = NULL;
+    InterlockedExchange(&ctx->ActiveStreamSlot, (LONG)MTK_CAM_ACTIVE_NONE);
+    MtkCamUnlock(ctx);
+  }
+}
+
 const KSDEVICE_DISPATCH gMtkCamDeviceDispatch = {
   MtkCamDeviceAdd,    /* Add */
   MtkCamDeviceStart,  /* Start */
@@ -387,7 +419,7 @@ const KSDEVICE_DISPATCH gMtkCamDeviceDispatch = {
   NULL,               /* QueryCapabilities */
   MtkCamDeviceStop,   /* SurpriseRemoval */
   NULL,               /* QueryPower */
-  NULL,               /* SetPower */
+  MtkCamDeviceSetPower, /* SetPower */
   NULL                /* QueryInterface */
 };
 

@@ -40,7 +40,13 @@
 #define MTK_MUSB20_MMIO_MIN_LEN        0x1000U
 #define MTK_MUSB20_POLL_MS             4U
 #define MTK_MUSB20_TYPEC_POLL_MS       250U
+#define MTK_MUSB20_TYPEC_IDLE_OFF_MS   2000U
 #define MTK_MUSB20_MAX_INT_SLOTS       MTK_MUSB20_INT_SLOT_COUNT
+
+/* GUID_CONSOLE_DISPLAY_STATE (0=OFF, 1=ON, 2=DIM). */
+static const GUID gUsbConsoleDisplayGuid = {
+  0x6FE69556U, 0x704AU, 0x47A0U, { 0x8FU, 0x24U, 0xC2U, 0x8DU, 0x93U, 0x6FU, 0xDAU, 0x47U }
+};
 
 /* USB 2.0 Hub Port Feature Selectors (USB 2.0 Table 11-17) */
 #define MTK_MUSB20_FEAT_PORT_CONNECTION        0U
@@ -69,7 +75,10 @@ typedef struct _MTK_MUSB20_CTRL_CTX {
   WDFTIMER           PollTimer;
   WDFWORKITEM        PollWorkItem;
   WDFTIMER           TypecTimer;
+  WDFTIMER           TypecIdleTimer;
   WDFWORKITEM        TypecWorkItem;
+  PVOID              ConsoleCallback;
+  volatile LONG      DisplayOff;
   WDFQUEUE           RootHubIntQueue;
 
   PMTK_MUSB20_EP_CTX    IntSlots[MTK_MUSB20_MAX_INT_SLOTS];
@@ -117,6 +126,7 @@ typedef struct _MTK_MUSB20_CTRL_CTX {
   ULONG              AutoDetachCount;
   ULONG              IdleStopped;
   ULONG              TypecNeedRearm;
+  ULONG              OtgLowVbatHold;
 
   volatile LONG      IrqCount;
   volatile LONG      UcxUrbCount;
@@ -849,6 +859,8 @@ static VOID NTAPI EvtPollWorkItem(WDFWORKITEM WorkItem) {
 
 /* ==================== Passive Deferred Workitem Dispatcher ==================== */
 
+static USBD_STATUS MapCoreStatusToUsbd(MTK_MUSB20_XFER_STATUS st);
+
 static VOID NTAPI EvtDeferredWorkItem(WDFWORKITEM WorkItem) {
   PMTK_MUSB20_WORK_CTX w = GetUsbWorkCtx(WorkItem);
   PMTK_MUSB20_CTRL_CTX c = w->Ctrl;
@@ -896,6 +908,11 @@ static VOID NTAPI EvtDeferredWorkItem(WDFWORKITEM WorkItem) {
 
       WdfWaitLockAcquire(c->HwLock, NULL);
       if (c->Core.host_active) {
+        uint16_t hubRoute = ComputeHubRoute(devCtx);
+        uint8_t  devSpd   = devCtx->Speed ? devCtx->Speed : c->Core.port_speed;
+        uint8_t  ep0Mps   = devCtx->Ep0MaxPacket ? devCtx->Ep0MaxPacket : 64u;
+        ULONG    attempt;
+
         newAddr = (UCHAR)((c->NextUsbAddr >= 1u && c->NextUsbAddr <= 126u) ? c->NextUsbAddr : 1u);
         c->NextUsbAddr = (newAddr >= 126u) ? 1u : (newAddr + 1u);
 
@@ -906,11 +923,16 @@ static VOID NTAPI EvtDeferredWorkItem(WDFWORKITEM WorkItem) {
         setAddr.wIndex        = 0u;
         setAddr.wLength       = 0u;
 
-        xst = MtkMusb20HostControlTransferEx(&c->Ops, &c->Core, 0u,
-                                          ComputeHubRoute(devCtx),
-                                          devCtx->Speed ? devCtx->Speed : c->Core.port_speed,
-                                          devCtx->Ep0MaxPacket ? devCtx->Ep0MaxPacket : 64u,
-                                          &setAddr, NULL, 0u, NULL);
+        xst = MTK_MUSB20_ERR_IO;
+        for (attempt = 0u; attempt < 2u; ++attempt) {
+          xst = MtkMusb20HostControlTransferEx(&c->Ops, &c->Core, 0u,
+                                               hubRoute, devSpd, ep0Mps,
+                                               &setAddr, NULL, 0u, NULL);
+          if (xst == MTK_MUSB20_OK || xst == MTK_MUSB20_ERR_DETACH) break;
+          WinUsbDelayUs(c, 15000u); /* 15 ms post-reset recovery for slow hubs/phones */
+        }
+        RecordUrbTrace(c, 0x0005u, newAddr, (UCHAR)devSpd, (ULONG)hubRoute,
+                       MapCoreStatusToUsbd(xst), (const UCHAR *)&setAddr);
         if (xst == MTK_MUSB20_OK) {
           WinUsbDelayUs(c, 3000u); /* USB 2.0 >= 2 ms SetAddress recovery interval */
           devCtx->UsbAddress = newAddr;
@@ -1017,6 +1039,27 @@ static VOID NTAPI EvtUsbPollTimer(WDFTIMER Timer) {
   }
 }
 
+static NTSTATUS NTAPI OnUsbPowerSetting(
+  _In_ LPCGUID SettingGuid,
+  _In_reads_bytes_(ValueLength) PVOID Value,
+  _In_ ULONG ValueLength,
+  _Inout_opt_ PVOID Ctx)
+{
+  PMTK_MUSB20_CTRL_CTX c = (PMTK_MUSB20_CTRL_CTX)Ctx;
+  ULONG val;
+  LONG next;
+  if (!c || !SettingGuid || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+  val = *(const ULONG *)Value;
+  if (RtlEqualMemory(SettingGuid, &gUsbConsoleDisplayGuid, sizeof(GUID))) {
+    next = (val == 0U) ? 1 : 0;
+    if (InterlockedExchange(&c->DisplayOff, next) != next && next == 0 && c->Running && c->TypecWorkItem) {
+      if (c->TypecIdleTimer) (VOID)WdfTimerStop(c->TypecIdleTimer, FALSE);
+      WdfWorkItemEnqueue(c->TypecWorkItem);
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
 static VOID NTAPI EvtTypecTimer(WDFTIMER Timer) {
   PMTK_MUSB20_CTRL_CTX c = GetUsbCtrlCtx(WdfTimerGetParentObject(Timer));
   if (c && c->Running && c->TypecWorkItem) {
@@ -1061,7 +1104,7 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
     WdfWaitLockRelease(c->HwLock);
     for (i = 0u; i < compCount; ++i) WdfRequestComplete(comps[i].Request, comps[i].Status);
     if (portChanged) CompletePendingRootHubInterrupt(c);
-    return;
+    goto RearmTimer;
   }
 
   /* Query Battery safety/VBUS snapshot first (GOLDEN 0.1.0.23).
@@ -1091,17 +1134,40 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
       c->TypecDetachDebounce = 0u;
     }
     WdfWaitLockRelease(c->HwLock);
-    return;
+    goto RearmTimer;
   }
 
-  /* Step 2: Post-OTG VBUS discharge cooldown (~500 ms in Sink Rd before resuming DRP) */
+  /* Step 2: Post-OTG VBUS discharge cooldown & low-Vbat anti-loop hysteresis.
+   * When Battery denies OTG due to Vbat droop (<3500 mV) or low SOC, stay in
+   * passive Sink Rd until either external charger VBUS attaches (clear hold
+   * immediately to charge) OR battery recovers >= 3700 mV and >= 12% SOC so
+   * resting Vbat rebound never oscillates AutoAtt/Det every second. */
+  if (c->OtgLowVbatHold && extVbus) {
+    c->OtgLowVbatHold = 0u;
+    c->TypecCooldownTicks = 0u;
+  }
   if (c->TypecCooldownTicks > 0u) {
     c->TypecCooldownTicks--;
-    if (c->TypecCooldownTicks == 0u && c->AutoOtgEnabled && !extVbus && !c->Core.host_active) {
-      (void)MtkAw35615EnterDrpToggle(&c->AwIo, &c->Aw);
+    if (c->TypecCooldownTicks == 0u) {
+      if (c->OtgLowVbatHold) {
+        if (haveBat && batResp.StatusOk && batResp.VbatMv >= 3700u && batResp.SocPercent >= 12u) {
+          c->OtgLowVbatHold = 0u;
+          if (c->AutoOtgEnabled && !extVbus && !c->Core.host_active) {
+            (void)MtkAw35615EnterDrpToggle(&c->AwIo, &c->Aw);
+          }
+        } else {
+          /* Still low Vbat/SOC: keep passive Sink Rd and recheck every 2 s */
+          c->OtgDenyReason = (haveBat && batResp.SocPercent < 12u)
+                               ? MTK_BAT_OTG_DENY_LOW_SOC
+                               : MTK_BAT_OTG_DENY_LOW_VBAT;
+          c->TypecCooldownTicks = 8u;
+        }
+      } else if (c->AutoOtgEnabled && !extVbus && !c->Core.host_active) {
+        (void)MtkAw35615EnterDrpToggle(&c->AwIo, &c->Aw);
+      }
     }
     WdfWaitLockRelease(c->HwLock);
-    return;
+    goto RearmTimer;
   }
 
   /* Step 3: If Auto-OTG disabled by user, stay passive Sink Rd */
@@ -1110,7 +1176,7 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
       (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
     }
     WdfWaitLockRelease(c->HwLock);
-    return;
+    goto RearmTimer;
   }
 
   /* Step 4: Autonomous AW35615 DRP state machine */
@@ -1121,7 +1187,7 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
         c->TypecNeedRearm = 0u;
       } else {
         WdfWaitLockRelease(c->HwLock);
-        return;
+        goto RearmTimer;
       }
     }
     ev = MtkAw35615PollDrp(&c->AwIo, &c->Aw, extVbus);
@@ -1161,9 +1227,19 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
               c->TypecCooldownTicks = 2u;
             }
           } else {
-            /* Battery denied 5V boost -> immediately lower GPIO 86 DRVBUS & resume DRP */
+            /* Battery denied 5V boost -> immediately lower GPIO 86 DRVBUS.
+             * On low-Vbat / low-SOC denial, enter Sink Rd with 10s hysteresis
+             * hold instead of immediately re-toggling DRP every second. */
             (void)CallBtUsbDrvbus(c, MTK_BT6631_DRVBUS_OP_LOW, NULL);
-            (void)MtkAw35615EnterDrpToggle(&c->AwIo, &c->Aw);
+            if (NT_SUCCESS(enSt) &&
+                (enResp.DenyReason == MTK_BAT_OTG_DENY_LOW_VBAT ||
+                 enResp.DenyReason == MTK_BAT_OTG_DENY_LOW_SOC)) {
+              c->OtgLowVbatHold = 1u;
+              c->TypecCooldownTicks = 40u; /* 10 s backoff in passive Sink Rd */
+              (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
+            } else {
+              (void)MtkAw35615EnterDrpToggle(&c->AwIo, &c->Aw);
+            }
           }
         } else {
           /* Spurious toggle (no stable Rd confirmed) -> resume DRP toggle */
@@ -1171,8 +1247,17 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
         }
       } else {
         /* Battery gate blocked (low SOC/Vbat or ext VBUS appeared) */
-        if (extVbus) (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
-        else (void)MtkAw35615EnterDrpToggle(&c->AwIo, &c->Aw);
+        if (extVbus) {
+          (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
+        } else if (haveBat &&
+                   (batResp.DenyReason == MTK_BAT_OTG_DENY_LOW_VBAT ||
+                    batResp.DenyReason == MTK_BAT_OTG_DENY_LOW_SOC)) {
+          c->OtgLowVbatHold = 1u;
+          c->TypecCooldownTicks = 40u; /* 10 s backoff in passive Sink Rd */
+          (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
+        } else {
+          (void)MtkAw35615EnterDrpToggle(&c->AwIo, &c->Aw);
+        }
       }
     }
   } else if (c->Aw.role == MTK_AW35615_ROLE_SOURCE) {
@@ -1201,7 +1286,15 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
     if (!recoveredOtg && (!c->Core.host_active || (haveBat && !batResp.OtgActive))) {
       SafeHostDisableLocked(c, comps, &compCount, MTK_MUSB20_MAX_INT_SLOTS * 2u);
       (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
-      c->TypecCooldownTicks = 4u; /* 1.0s VBUS discharge + Vbat recovery before DRP */
+      if (haveBat &&
+          (batResp.DenyReason == MTK_BAT_OTG_DENY_LOW_VBAT ||
+           batResp.DenyReason == MTK_BAT_OTG_DENY_LOW_SOC ||
+           batResp.VbatMv < 3550u)) {
+        c->OtgLowVbatHold = 1u;
+        c->TypecCooldownTicks = 40u; /* 10 s anti-loop hold until Vbat >= 3700 mV */
+      } else {
+        c->TypecCooldownTicks = 4u; /* 1.0s VBUS discharge + Vbat recovery before DRP */
+      }
       c->VbusErrRetryCount  = 0u;
       c->SourceStableTicks  = 0u;
       c->AutoDetachCount++;
@@ -1257,6 +1350,22 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
     WdfRequestComplete(comps[i].Request, comps[i].Status);
   }
   if (portChanged) CompletePendingRootHubInterrupt(c);
+
+RearmTimer:
+  /* Adaptive one-shot Type-C DRP timer: 250 ms active / Display ON (or before AW35615
+   * is detected / while cooldown ticks count down), or coalesced 2000 ms (0.5 Hz) when
+   * Display OFF / LPE and idle. Always stop opposite timer to avoid overlap. */
+  if (c->Running) {
+    BOOLEAN lowPwr = (InterlockedCompareExchange(&c->DisplayOff, 0, 0) != 0) ? TRUE : FALSE;
+    if (lowPwr && c->Aw.detected && !c->Core.host_active && !c->Otg5vActive &&
+        !c->ManualHostMode && c->TypecCooldownTicks == 0u && c->TypecIdleTimer) {
+      if (c->TypecTimer) (VOID)WdfTimerStop(c->TypecTimer, FALSE);
+      WdfTimerStart(c->TypecIdleTimer, WDF_REL_TIMEOUT_IN_MS(MTK_MUSB20_TYPEC_IDLE_OFF_MS));
+    } else if (c->TypecTimer) {
+      if (c->TypecIdleTimer) (VOID)WdfTimerStop(c->TypecIdleTimer, FALSE);
+      WdfTimerStart(c->TypecTimer, WDF_REL_TIMEOUT_IN_MS(MTK_MUSB20_TYPEC_POLL_MS));
+    }
+  }
 }
 
 /* ==================== UCX 1.6 Endpoint Callbacks & URB Queue ==================== */
@@ -1537,6 +1646,45 @@ static VOID NTAPI EvtEndpointCleanup(WDFOBJECT Object) {
   }
 }
 
+static VOID CancelPendingIntQueue(WDFQUEUE PendingIntQueue) {
+  WDFREQUEST req = NULL;
+  if (!PendingIntQueue) return;
+  while (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(PendingIntQueue, &req)) && req) {
+    WDF_REQUEST_PARAMETERS params;
+    PURB urb;
+    WDF_REQUEST_PARAMETERS_INIT(&params);
+    WdfRequestGetParameters(req, &params);
+    urb = (PURB)params.Parameters.Others.Arg1;
+    if (urb) {
+      urb->UrbBulkOrInterruptTransfer.TransferBufferLength = 0u;
+      urb->UrbHeader.Status = USBD_STATUS_CANCELED;
+    }
+    WdfRequestComplete(req, STATUS_CANCELLED);
+    req = NULL;
+  }
+}
+
+static VOID NTAPI EvtEndpointPurgeQueueComplete(WDFQUEUE Queue, WDFCONTEXT Context) {
+  UCXENDPOINT ucxEp = (UCXENDPOINT)Context;
+  UNREFERENCED_PARAMETER(Queue);
+  if (ucxEp) {
+    UcxEndpointPurgeComplete(ucxEp);
+  }
+}
+
+static VOID NTAPI EvtEndpointAbortQueueComplete(WDFQUEUE Queue, WDFCONTEXT Context) {
+  UCXENDPOINT ucxEp = (UCXENDPOINT)Context;
+  /* Per UCX contract: EvtEndpointAbort cancels in-flight/queued transfers but
+   * MUST leave the endpoint queue RUNNING (UCX does not call EvtEndpointStart
+   * after EvtEndpointAbort). Restart the queue before completing abort! */
+  if (Queue) {
+    WdfIoQueueStart(Queue);
+  }
+  if (ucxEp) {
+    UcxEndpointAbortComplete(ucxEp);
+  }
+}
+
 static VOID NTAPI EvtEndpointPurge(UCXCONTROLLER UcxController, UCXENDPOINT UcxEndpoint) {
   PMTK_MUSB20_EP_CTX ep = GetUsbEpCtx(UcxEndpoint);
   UNREFERENCED_PARAMETER(UcxController);
@@ -1549,8 +1697,14 @@ static VOID NTAPI EvtEndpointPurge(UCXCONTROLLER UcxController, UCXENDPOINT UcxE
       }
       WdfSpinLockRelease(ep->Ctrl->StateLock);
     }
-    if (ep->PendingIntQueue) WdfIoQueuePurge(ep->PendingIntQueue, NULL, NULL);
-    if (ep->IoQueue) WdfIoQueuePurge(ep->IoQueue, NULL, NULL);
+    if (ep->PendingIntQueue) {
+      CancelPendingIntQueue(ep->PendingIntQueue);
+      WdfIoQueuePurge(ep->PendingIntQueue, NULL, NULL);
+    }
+    if (ep->IoQueue) {
+      WdfIoQueuePurge(ep->IoQueue, EvtEndpointPurgeQueueComplete, UcxEndpoint);
+      return;
+    }
   }
   UcxEndpointPurgeComplete(UcxEndpoint);
 }
@@ -1580,8 +1734,15 @@ static VOID NTAPI EvtEndpointAbort(UCXCONTROLLER UcxController, UCXENDPOINT UcxE
       }
       WdfSpinLockRelease(ep->Ctrl->StateLock);
     }
-    if (ep->PendingIntQueue) WdfIoQueuePurge(ep->PendingIntQueue, NULL, NULL);
-    if (ep->IoQueue) WdfIoQueuePurge(ep->IoQueue, NULL, NULL);
+    /* Drain queued Interrupt IN requests while keeping PendingIntQueue started */
+    if (ep->PendingIntQueue) {
+      CancelPendingIntQueue(ep->PendingIntQueue);
+    }
+    /* Purge IoQueue asynchronously and immediately restart it in callback before UcxEndpointAbortComplete */
+    if (ep->IoQueue) {
+      WdfIoQueuePurge(ep->IoQueue, EvtEndpointAbortQueueComplete, UcxEndpoint);
+      return;
+    }
   }
   UcxEndpointAbortComplete(UcxEndpoint);
 }
@@ -1695,6 +1856,17 @@ static VOID NTAPI EvtUsbDeviceEndpointsConfigure(UCXCONTROLLER UcxController, WD
       }
     }
     WdfSpinLockRelease(c->StateLock);
+    if (cfg && cfg->EndpointsToEnable) {
+      for (i = 0u; i < cfg->EndpointsToEnableCount; ++i) {
+        if (cfg->EndpointsToEnable[i]) {
+          PMTK_MUSB20_EP_CTX ep = GetUsbEpCtx(cfg->EndpointsToEnable[i]);
+          if (ep) {
+            if (ep->PendingIntQueue) WdfIoQueueStart(ep->PendingIntQueue);
+            if (ep->IoQueue) WdfIoQueueStart(ep->IoQueue);
+          }
+        }
+      }
+    }
   }
   WdfRequestComplete(Request, STATUS_SUCCESS);
 }
@@ -2764,8 +2936,10 @@ static NTSTATUS NTAPI EvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE 
   PMTK_MUSB20_CTRL_CTX c = GetUsbCtrlCtx(Device);
   UNREFERENCED_PARAMETER(PreviousState);
   c->Running = 1u;
-  if (c->TypecTimer) {
-    WdfTimerStart(c->TypecTimer, WDF_REL_TIMEOUT_IN_MS(MTK_MUSB20_TYPEC_POLL_MS));
+  InterlockedExchange(&c->DisplayOff, 0);
+  if (!c->ConsoleCallback) {
+    (VOID)PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Device),
+                                         &gUsbConsoleDisplayGuid, OnUsbPowerSetting, c, &c->ConsoleCallback);
   }
   if (c->TypecWorkItem) {
     WdfWorkItemEnqueue(c->TypecWorkItem);
@@ -2779,8 +2953,10 @@ static NTSTATUS NTAPI EvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE T
   ULONG compCount = 0u, ci;
   UNREFERENCED_PARAMETER(TargetState);
 
-  if (c->TypecTimer) WdfTimerStop(c->TypecTimer, FALSE);
-  if (c->PollTimer)  WdfTimerStop(c->PollTimer, FALSE);
+  if (c->ConsoleCallback) {
+    (VOID)PoUnregisterPowerSettingCallback(c->ConsoleCallback);
+    c->ConsoleCallback = NULL;
+  }
 
   WdfWaitLockAcquire(c->HwLock, NULL);
   c->Running = 0u;
@@ -2790,6 +2966,10 @@ static NTSTATUS NTAPI EvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE T
     (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
   }
   WdfWaitLockRelease(c->HwLock);
+
+  if (c->TypecTimer)     WdfTimerStop(c->TypecTimer, TRUE);
+  if (c->TypecIdleTimer) WdfTimerStop(c->TypecIdleTimer, TRUE);
+  if (c->PollTimer)      WdfTimerStop(c->PollTimer, TRUE);
 
   for (ci = 0u; ci < compCount; ++ci) WdfRequestComplete(comps[ci].Request, comps[ci].Status);
   /* Complete any pending USBHUB3 RootHub interrupt IRP so PnP remove/restart never hangs */
@@ -2810,9 +2990,6 @@ static NTSTATUS NTAPI EvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Re
   ULONG compCount = 0u, ci;
   UNREFERENCED_PARAMETER(ResourcesTranslated);
 
-  if (c->TypecTimer) WdfTimerStop(c->TypecTimer, FALSE);
-  if (c->PollTimer)  WdfTimerStop(c->PollTimer, FALSE);
-
   WdfWaitLockAcquire(c->HwLock, NULL);
   c->Running = 0u;
   c->ManualHostMode = 0u;
@@ -2821,6 +2998,10 @@ static NTSTATUS NTAPI EvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Re
     (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
   }
   WdfWaitLockRelease(c->HwLock);
+
+  if (c->TypecTimer)     WdfTimerStop(c->TypecTimer, TRUE);
+  if (c->TypecIdleTimer) WdfTimerStop(c->TypecIdleTimer, TRUE);
+  if (c->PollTimer)      WdfTimerStop(c->PollTimer, TRUE);
 
   for (ci = 0u; ci < compCount; ++ci) WdfRequestComplete(comps[ci].Request, comps[ci].Status);
   if (c->TypecWorkItem) WdfWorkItemFlush(c->TypecWorkItem);
@@ -2932,12 +3113,22 @@ static NTSTATUS NTAPI EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Devic
     if (!NT_SUCCESS(st)) return st;
   }
 
-  WDF_TIMER_CONFIG_INIT_PERIODIC(&tcfg, EvtTypecTimer, MTK_MUSB20_TYPEC_POLL_MS);
+  WDF_TIMER_CONFIG_INIT(&tcfg, EvtTypecTimer);
   tcfg.AutomaticSerialization = FALSE;
+  tcfg.TolerableDelay = 30;
   WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
   attrs.ParentObject   = device;
   attrs.ExecutionLevel = WdfExecutionLevelDispatch;
   st = WdfTimerCreate(&tcfg, &attrs, &c->TypecTimer);
+  if (!NT_SUCCESS(st)) return st;
+
+  WDF_TIMER_CONFIG_INIT(&tcfg, EvtTypecTimer);
+  tcfg.AutomaticSerialization = FALSE;
+  tcfg.TolerableDelay = 250;
+  WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+  attrs.ParentObject   = device;
+  attrs.ExecutionLevel = WdfExecutionLevelDispatch;
+  st = WdfTimerCreate(&tcfg, &attrs, &c->TypecIdleTimer);
   if (!NT_SUCCESS(st)) return st;
 
   {

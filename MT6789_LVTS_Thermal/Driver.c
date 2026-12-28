@@ -15,6 +15,9 @@ enum { ThermalPollMs = 100 };
 typedef struct {
     PUCHAR Controller;
     WDFTIMER Timer;
+    WDFWORKITEM PowerWork;
+    PVOID ConsoleCallback;
+    volatile LONG DisplayOff;
     HANDLE CallbackHandle;
     PVOID Registration;
     KSPIN_LOCK CacheLock;
@@ -23,6 +26,11 @@ typedef struct {
     MTK_GPU_THERMAL_TIMED_SAMPLE Cached;
 } THERMAL_CONTEXT;
 
+/* GUID_CONSOLE_DISPLAY_STATE (0=OFF, 1=ON, 2=DIM). */
+static const GUID gLvtsConsoleDisplayGuid = {
+    0x6FE69556U, 0x704AU, 0x47A0U, { 0x8FU, 0x24U, 0xC2U, 0x8DU, 0x93U, 0x6FU, 0xDAU, 0x47U }
+};
+
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(THERMAL_CONTEXT, ThermalContext)
 
 static EVT_WDF_DEVICE_PREPARE_HARDWARE PrepareHardware;
@@ -30,6 +38,7 @@ static EVT_WDF_DEVICE_RELEASE_HARDWARE ReleaseHardware;
 static EVT_WDF_DEVICE_D0_ENTRY EnterD0;
 static EVT_WDF_DEVICE_D0_EXIT ExitD0;
 static EVT_WDF_TIMER PollTemperature;
+static EVT_WDF_WORKITEM OnThermalPowerWork;
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL SampleTemperature;
 static EVT_WDF_DRIVER_DEVICE_ADD AddDevice;
 DRIVER_INITIALIZE DriverEntry;
@@ -124,14 +133,59 @@ static NTSTATUS ReleaseHardware(WDFDEVICE device, WDFCMRESLIST translated)
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN IsThermalSuspended(THERMAL_CONTEXT *context)
+{
+    return (InterlockedCompareExchange(&context->DisplayOff, 0, 0) != 0) ? TRUE : FALSE;
+}
+
+static NTSTATUS NTAPI OnThermalPowerSetting(
+    _In_ LPCGUID settingGuid,
+    _In_reads_bytes_(valueLength) PVOID value,
+    _In_ ULONG valueLength,
+    _Inout_opt_ PVOID ctx
+)
+{
+    THERMAL_CONTEXT *context = (THERMAL_CONTEXT *)ctx;
+    if (!context || !settingGuid || !value || valueLength < sizeof(ULONG))
+        return STATUS_SUCCESS;
+    const ULONG v = *(const ULONG *)value;
+    if (RtlEqualMemory(settingGuid, &gLvtsConsoleDisplayGuid, sizeof(GUID))) {
+        const LONG next = (v == 0U) ? 1 : 0;
+        if (InterlockedExchange(&context->DisplayOff, next) != next && context->PowerWork)
+            WdfWorkItemEnqueue(context->PowerWork);
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID OnThermalPowerWork(WDFWORKITEM workItem)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(workItem);
+    THERMAL_CONTEXT *context = ThermalContext(device);
+    if (IsThermalSuspended(context)) {
+        WdfTimerStop(context->Timer, TRUE);
+    } else {
+        KIRQL irql;
+        KeAcquireSpinLock(&context->CacheLock, &irql);
+        if (context->Sampling)
+            WdfTimerStart(context->Timer, WDF_REL_TIMEOUT_IN_MS(1));
+        KeReleaseSpinLock(&context->CacheLock, irql);
+    }
+}
+
 static NTSTATUS EnterD0(WDFDEVICE device, WDF_POWER_DEVICE_STATE previous)
 {
     UNREFERENCED_PARAMETER(previous);
     THERMAL_CONTEXT *context = ThermalContext(device);
+    InterlockedExchange(&context->DisplayOff, 0);
+    if (!context->ConsoleCallback) {
+        (VOID)PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(device),
+            &gLvtsConsoleDisplayGuid, OnThermalPowerSetting, context, &context->ConsoleCallback);
+    }
     KIRQL irql;
     KeAcquireSpinLock(&context->CacheLock, &irql);
     context->Sampling = TRUE;
-    WdfTimerStart(context->Timer, WDF_REL_TIMEOUT_IN_MS(1));
+    if (!IsThermalSuspended(context))
+        WdfTimerStart(context->Timer, WDF_REL_TIMEOUT_IN_MS(1));
     KeReleaseSpinLock(&context->CacheLock, irql);
     return STATUS_SUCCESS;
 }
@@ -140,6 +194,10 @@ static NTSTATUS ExitD0(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
 {
     UNREFERENCED_PARAMETER(target);
     THERMAL_CONTEXT *context = ThermalContext(device);
+    if (context->ConsoleCallback) {
+        (VOID)PoUnregisterPowerSettingCallback(context->ConsoleCallback);
+        context->ConsoleCallback = NULL;
+    }
     KIRQL irql;
     KeAcquireSpinLock(&context->CacheLock, &irql);
     context->Sampling = FALSE;
@@ -147,6 +205,8 @@ static NTSTATUS ExitD0(WDFDEVICE device, WDF_POWER_DEVICE_STATE target)
         .Sensor = {.Size = sizeof(context->Cached), .Version = 2, .Status = MtkGpuThermalNotSampling}
     };
     KeReleaseSpinLock(&context->CacheLock, irql);
+    if (context->PowerWork)
+        WdfWorkItemFlush(context->PowerWork);
     WdfTimerStop(context->Timer, TRUE);
     return STATUS_SUCCESS;
 }
@@ -227,12 +287,14 @@ static VOID PollTemperature(WDFTIMER timer)
 {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(timer);
     THERMAL_CONTEXT *context = ThermalContext(device);
+    if (IsThermalSuspended(context))
+        return;
     MTK_GPU_THERMAL_TIMED_SAMPLE sample;
     ReadTemperature(device, &sample);
 
     KIRQL irql;
     KeAcquireSpinLock(&context->CacheLock, &irql);
-    if (context->Sampling) {
+    if (context->Sampling && !IsThermalSuspended(context)) {
         context->Cached = sample;
         WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(ThermalPollMs));
     }
@@ -303,11 +365,19 @@ static NTSTATUS AddDevice(WDFDRIVER driver, PWDFDEVICE_INIT init)
     WDF_TIMER_CONFIG timer;
     WDF_TIMER_CONFIG_INIT(&timer, PollTemperature);
     timer.AutomaticSerialization = FALSE;
-    timer.TolerableDelay = 0;
+    timer.TolerableDelay = 15;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = device;
     attributes.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfTimerCreate(&timer, &attributes, &context->Timer);
+    if (!NT_SUCCESS(status))
+        return status;
+    WDF_WORKITEM_CONFIG workCfg;
+    WDF_WORKITEM_CONFIG_INIT(&workCfg, OnThermalPowerWork);
+    workCfg.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = device;
+    status = WdfWorkItemCreate(&workCfg, &attributes, &context->PowerWork);
     if (!NT_SUCCESS(status))
         return status;
     status = WdfDeviceCreateSymbolicLink(device, &link);

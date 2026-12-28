@@ -78,6 +78,11 @@ typedef struct _MTK_GEN97MD_DEVICE_CTX {
   WDFSPINLOCK         Lock;
   WDFSPINLOCK         DpmaifLock;
   WDFTIMER            PollTimer;
+  WDFTIMER            IdlePollTimer;
+  PVOID               ConsoleCallback;
+  volatile LONG       DisplayOff;
+  ULONGLONG           LastActivityMs;
+  ULONGLONG           LastPollMs;
 
   /* Mapped hardware MMIO windows (order matches Modem.asl _CRS) */
   volatile UCHAR     *MmioVa[6];
@@ -213,6 +218,7 @@ typedef struct _MTK_GEN97MD_DEVICE_CTX {
   ULONG               AtRxLen;
   CHAR                AtLineAcc[256];
   ULONG               AtLineLen;
+  volatile LONG       InIdlePoll;
 } MTK_GEN97MD_DEVICE_CTX, *PMTK_GEN97MD_DEVICE_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MTK_GEN97MD_DEVICE_CTX, GetModemDevCtx)
@@ -1502,9 +1508,19 @@ static BOOLEAN NTAPI EvtModemIsr(WDFINTERRUPT Interrupt, ULONG MessageID) {
   return TRUE;
 }
 
+static VOID KickModemFastPoll(PMTK_GEN97MD_DEVICE_CTX Ctx) {
+  if (!Ctx || !Ctx->Running) return;
+  Ctx->LastActivityMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
+  if (InterlockedExchange(&Ctx->InIdlePoll, 0) != 0) {
+    if (Ctx->IdlePollTimer) (VOID)WdfTimerStop(Ctx->IdlePollTimer, FALSE);
+    if (Ctx->PollTimer) WdfTimerStart(Ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(10));
+  }
+}
+
 static VOID NTAPI EvtModemDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject) {
   PMTK_GEN97MD_DEVICE_CTX ctx = GetModemDevCtx((WDFDEVICE)AssociatedObject);
   UNREFERENCED_PARAMETER(Interrupt);
+  KickModemFastPoll(ctx);
   ProcessCcifEvents(ctx, FALSE);
 }
 
@@ -1629,6 +1645,7 @@ static BOOLEAN NTAPI EvtDpmaifIsr(WDFINTERRUPT Interrupt, ULONG MessageID) {
 static VOID NTAPI EvtDpmaifDpc(WDFINTERRUPT Interrupt, WDFOBJECT AssociatedObject) {
   PMTK_GEN97MD_DEVICE_CTX ctx = GetModemDevCtx((WDFDEVICE)AssociatedObject);
   UNREFERENCED_PARAMETER(Interrupt);
+  KickModemFastPoll(ctx);
   DrainDpmaifAndNotifyRx(ctx, TRUE);
 }
 
@@ -1709,14 +1726,84 @@ static BOOLEAN PrepareDpmaifRingsForStart(PMTK_GEN97MD_DEVICE_CTX Ctx, MTK_GEN97
   return TRUE;
 }
 
+/* GUID_CONSOLE_DISPLAY_STATE (0=OFF, 1=ON, 2=DIM). */
+static const GUID gModemConsoleDisplayGuid = {
+  0x6FE69556U, 0x704AU, 0x47A0U, { 0x8FU, 0x24U, 0xC2U, 0x8DU, 0x93U, 0x6FU, 0xDAU, 0x47U }
+};
+
+static NTSTATUS NTAPI OnModemPowerSetting(
+  _In_ LPCGUID SettingGuid,
+  _In_reads_bytes_(ValueLength) PVOID Value,
+  _In_ ULONG ValueLength,
+  _Inout_opt_ PVOID Ctx)
+{
+  PMTK_GEN97MD_DEVICE_CTX ctx = (PMTK_GEN97MD_DEVICE_CTX)Ctx;
+  ULONG val;
+  LONG next;
+  if (!ctx || !SettingGuid || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+  val = *(const ULONG *)Value;
+  if (RtlEqualMemory(SettingGuid, &gModemConsoleDisplayGuid, sizeof(GUID))) {
+    next = (val == 0U) ? 1 : 0;
+    if (InterlockedExchange(&ctx->DisplayOff, next) != next && next == 0 && ctx->Running && ctx->PollTimer) {
+      InterlockedExchange(&ctx->InIdlePoll, 0);
+      ctx->LastActivityMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
+      if (ctx->IdlePollTimer) (VOID)WdfTimerStop(ctx->IdlePollTimer, FALSE);
+      WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(10));
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
 static VOID NTAPI EvtModemPollTimer(WDFTIMER Timer) {
   PMTK_GEN97MD_DEVICE_CTX ctx = GetModemDevCtx(WdfTimerGetParentObject(Timer));
+  ULONGLONG nowMs;
+  BOOLEAN busy = FALSE;
+  if (!ctx || !ctx->Running) return;
+  nowMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
+  ctx->LastPollMs = nowMs;
+
   ProcessCcifEvents(ctx, TRUE);
-  if (ctx && ctx->Running && ctx->DpmaifReady) {
+  if (ctx->Running && ctx->DpmaifReady) {
     uint32_t pitWr = WinModemRead32(ctx, MTK_GEN97MD_REG_DPMAIF_UL, MTK_DPMAIF_PD_DL_PIT_WR_IDX) & 0xFFFFu;
     if (pitWr != ctx->DpmaifRing.pit_rd_idx || ctx->SwRxHead != ctx->SwRxTail ||
         ctx->DpmaifRing.ul_drb_widx != ctx->DpmaifRing.ul_drb_ridx) {
+      busy = TRUE;
       DrainDpmaifAndNotifyRx(ctx, FALSE);
+    }
+  }
+
+  /* Keep 10 ms fast polling during MD1 handshake, paced AT init, Phase B SIM/network
+   * registration, slot switch, PDN attach, manual AT, or active data bursts; back off
+   * to coalesced 100 ms (Display ON) / 500 ms (Display OFF/LPE) once registered & idle. */
+  if (!ctx->Core.hs1_received || !ctx->Core.hs2_received ||
+      ctx->Core.sim.ready_state != MTK_MBIM_READY_INITIALIZED ||
+      ctx->Core.sim.slot_switch_pending || ctx->Core.sim.pdn_pending ||
+      ctx->ManualAtHoldTicks > 0u ||
+      (ctx->SimPollAttempts < 24u &&
+       (ctx->Core.sim.imei[0] == 0 || ctx->Core.sim.imsi[0] == 0 || ctx->Core.sim.iccid[0] == 0 ||
+        (ctx->Core.sim.reg_state != MTK_MBIM_REG_HOME &&
+         ctx->Core.sim.reg_state != MTK_MBIM_REG_ROAMING) ||
+        ctx->Core.sim.rssi == 99u))) {
+    busy = TRUE;
+  }
+  if (busy) {
+    ctx->LastActivityMs = nowMs;
+  }
+
+  if (ctx->Running) {
+    BOOLEAN lowPwr = (InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) != 0) ? TRUE : FALSE;
+    if (busy || (nowMs - ctx->LastActivityMs) < 2000ULL || !ctx->IdlePollTimer) {
+      InterlockedExchange(&ctx->InIdlePoll, 0);
+      if (ctx->IdlePollTimer) (VOID)WdfTimerStop(ctx->IdlePollTimer, FALSE);
+      WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(10));
+    } else if (lowPwr) {
+      InterlockedExchange(&ctx->InIdlePoll, 1);
+      if (ctx->PollTimer) (VOID)WdfTimerStop(ctx->PollTimer, FALSE);
+      WdfTimerStart(ctx->IdlePollTimer, WDF_REL_TIMEOUT_IN_MS(500));
+    } else {
+      InterlockedExchange(&ctx->InIdlePoll, 1);
+      if (ctx->PollTimer) (VOID)WdfTimerStop(ctx->PollTimer, FALSE);
+      WdfTimerStart(ctx->IdlePollTimer, WDF_REL_TIMEOUT_IN_MS(100));
     }
   }
 }
@@ -1910,6 +1997,9 @@ static VOID NTAPI EvtTxQueueAdvance(NETPACKETQUEUE PacketQueue) {
     MtkDpmaifTxKick(&ctx->Ops, &ctx->DpmaifRing);
   }
   WdfSpinLockRelease(ctx->DpmaifLock);
+  if (enqueued > 0u) {
+    KickModemFastPoll(ctx);
+  }
 }
 
 static VOID NTAPI EvtRxQueueAdvance(NETPACKETQUEUE PacketQueue) {
@@ -2189,9 +2279,13 @@ static VOID NTAPI EvtMbbDeviceSendMbimFragment(WDFDEVICE Device, MBBREQUEST Send
       }
     } else if (asyncPending) {
       /* Async MBIM_CID_CONNECT SET: MbbDeviceResponseAvailable fires once AT PDN completes */
+      KickModemFastPoll(ctx);
       MbbRequestComplete(SendRequest, STATUS_SUCCESS);
     } else {
       MbbRequestComplete(SendRequest, STATUS_INVALID_DEVICE_REQUEST);
+    }
+    if (ok && atCmd[0] != 0) {
+      KickModemFastPoll(ctx);
     }
   }
   ExFreePoolWithTag(respBuf, MTK_GEN97MD_POOL_TAG);
@@ -2498,6 +2592,8 @@ static VOID NTAPI EvtControlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
       WdfSpinLockRelease(ctx->Lock);
 
       if (ctx->PollTimer) WdfTimerStop(ctx->PollTimer, TRUE);
+      if (ctx->IdlePollTimer) WdfTimerStop(ctx->IdlePollTimer, TRUE);
+      InterlockedExchange(&ctx->InIdlePoll, 0);
       KeFlushQueuedDpcs();
 
       /* Full MT6789 scpsys_md_power_off -> power_on + bus_protect clear + CCIF0 soft-reset
@@ -3208,6 +3304,7 @@ static NTSTATUS NTAPI EvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Re
     (void)MtkGen97ModemDpmaifStopHw(&ctx->Ops, &ctx->Core);
   }
   if (ctx->PollTimer) WdfTimerStop(ctx->PollTimer, TRUE);
+  if (ctx->IdlePollTimer) WdfTimerStop(ctx->IdlePollTimer, TRUE);
   if (gActiveModemCtx == ctx) gActiveModemCtx = NULL;
 
   for (i = 0u; i < 6u; ++i) {
@@ -3265,16 +3362,28 @@ static NTSTATUS NTAPI EvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE 
   PMTK_GEN97MD_DEVICE_CTX ctx = GetModemDevCtx(Device);
   UNREFERENCED_PARAMETER(PreviousState);
   ctx->Running = 1u;
+  ctx->LastActivityMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
+  InterlockedExchange(&ctx->DisplayOff, 0);
+  if (!ctx->ConsoleCallback) {
+    (VOID)PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Device),
+                                         &gModemConsoleDisplayGuid, OnModemPowerSetting, ctx, &ctx->ConsoleCallback);
+  }
   if (ctx->PollTimer) WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(10));
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS NTAPI EvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState) {
   PMTK_GEN97MD_DEVICE_CTX ctx = GetModemDevCtx(Device);
-  UNREFERENCED_PARAMETER(TargetState);
+  if (ctx->ConsoleCallback) {
+    (VOID)PoUnregisterPowerSettingCallback(ctx->ConsoleCallback);
+    ctx->ConsoleCallback = NULL;
+  }
   ctx->Running = 0u;
   if (ctx->PollTimer) WdfTimerStop(ctx->PollTimer, TRUE);
-  if (ctx->DpmaifReady && ctx->MmioVa[4] && ctx->MmioVa[5]) {
+  if (ctx->IdlePollTimer) WdfTimerStop(ctx->IdlePollTimer, TRUE);
+  /* Only tear down DPMAIF hardware on final D3 (shutdown/remove). Transient S0ix D3
+   * transitions must preserve DPMAIF rings so 4G LTE data resumes cleanly in D0Entry! */
+  if (TargetState == WdfPowerDeviceD3Final && ctx->DpmaifReady && ctx->MmioVa[4] && ctx->MmioVa[5]) {
     ctx->DpmaifReady = 0u;
     KeFlushQueuedDpcs();
     (void)MtkGen97ModemDpmaifStopHw(&ctx->Ops, &ctx->Core);
@@ -3351,12 +3460,21 @@ static NTSTATUS NTAPI EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Devic
   st = WdfSpinLockCreate(&attrs, &ctx->DpmaifLock);
   if (!NT_SUCCESS(st)) return st;
 
-  WDF_TIMER_CONFIG_INIT_PERIODIC(&tCfg, EvtModemPollTimer, 10u);
+  WDF_TIMER_CONFIG_INIT(&tCfg, EvtModemPollTimer);
   tCfg.AutomaticSerialization = FALSE;
   WDF_OBJECT_ATTRIBUTES_INIT(&tAttrs);
   tAttrs.ParentObject = device;
   tAttrs.ExecutionLevel = WdfExecutionLevelDispatch;
   st = WdfTimerCreate(&tCfg, &tAttrs, &ctx->PollTimer);
+  if (!NT_SUCCESS(st)) return st;
+
+  WDF_TIMER_CONFIG_INIT(&tCfg, EvtModemPollTimer);
+  tCfg.AutomaticSerialization = FALSE;
+  tCfg.TolerableDelay = 100;
+  WDF_OBJECT_ATTRIBUTES_INIT(&tAttrs);
+  tAttrs.ParentObject = device;
+  tAttrs.ExecutionLevel = WdfExecutionLevelDispatch;
+  st = WdfTimerCreate(&tCfg, &tAttrs, &ctx->IdlePollTimer);
   if (!NT_SUCCESS(st)) return st;
 
   MBB_DEVICE_CONFIG_INIT(&mbbCfg,

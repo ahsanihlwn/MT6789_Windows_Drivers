@@ -37,7 +37,14 @@
 
 #define MTK_BT6631_HCI_RX_SLOTS       32u
 #define MTK_BT6631_HCI_MAX_PKT_BYTES  1040u
-#define MTK_BT6631_POLL_MS         2u
+#define MTK_BT6631_POLL_MS            2u
+#define MTK_BT6631_IDLE_ON_POLL_MS    50u
+#define MTK_BT6631_IDLE_OFF_POLL_MS   500u
+
+/* GUID_CONSOLE_DISPLAY_STATE (0=OFF, 1=ON, 2=DIM). */
+static const GUID gBtConsoleDisplayGuid = {
+  0x6FE69556U, 0x704AU, 0x47A0U, { 0x8FU, 0x24U, 0xC2U, 0x8DU, 0x93U, 0x6FU, 0xDAU, 0x47U }
+};
 
 /* System Device Class GUID {4d36e97d-e325-11ce-bfc1-08002be10318} for VM FDO SDDL */
 static const GUID gMtkBt6631VmClassGuid = {
@@ -75,9 +82,15 @@ typedef struct _MTK_BT6631_DEV_CTX {
   WDFQUEUE               PendingEventQueue;
   WDFQUEUE               PendingAclQueue;
   WDFTIMER               RxPollTimer;
+  WDFTIMER               RxIdleTimer;
   WDFSPINLOCK            RxLock;
   WDFSPINLOCK            TxLock;
 
+  PVOID                  ConsoleCallback;
+  volatile LONG          DisplayOff;
+  ULONGLONG              LastActivityMs;
+
+  BOOLEAN                HardwareReady;
   BOOLEAN                Running;
   BOOLEAN                BthxVersionSet;
   BOOLEAN                WmtReady;
@@ -353,12 +366,14 @@ static void OnStpRxPacket(void *Ctx, uint8_t Ch, const uint8_t *Data, uint16_t L
 
 /* ==================== STP TX/RX Wire Transport ==================== */
 
-static void DrainRxWire(MTK_BT6631_DEV_CTX *d) {
+static BOOLEAN DrainRxWire(MTK_BT6631_DEV_CTX *d) {
+  BOOLEAN gotAny = FALSE;
 #ifdef MTK_BT6631_VM_TEST
   UCHAR buf[512];
   size_t n;
   while ((n = MtkBt6631SimDrainRxWire(&d->Sim, buf, sizeof(buf))) > 0u) {
     MtkStpParserFeed(&d->StpRxParser, buf, n);
+    gotAny = TRUE;
   }
 #else
   if (d->BankVa[MTK_CONNSYS_REG_BTIF]) {
@@ -373,9 +388,14 @@ static void DrainRxWire(MTK_BT6631_DEV_CTX *d) {
         break;
       }
       MtkStpParserFeed(&d->StpRxParser, buf, got);
+      gotAny = TRUE;
     }
   }
 #endif
+  if (gotAny) {
+    d->LastActivityMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
+  }
+  return gotAny;
 }
 
 /* Caller MUST hold d->TxLock. */
@@ -695,8 +715,15 @@ static void HandleBthxRequest(MTK_BT6631_DEV_CTX *d, WDFREQUEST Request, ULONG C
       } else {
         ++d->HciAclTxCount;
       }
+      d->LastActivityMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
       st = TransmitStpPacketLocked(d, MTK_STP_CH_BT, d->TxH4Buf, (uint16_t)(rw->DataLen + 1u));
       WdfSpinLockRelease(d->TxLock);
+
+      /* Snap back immediately to 2 ms active poll on outgoing HCI traffic */
+      if (d->Running && d->RxPollTimer) {
+        if (d->RxIdleTimer) (VOID)WdfTimerStop(d->RxIdleTimer, FALSE);
+        WdfTimerStart(d->RxPollTimer, WDF_REL_TIMEOUT_IN_MS(MTK_BT6631_POLL_MS));
+      }
 
       /* Complete any HCI events/ACL that arrived without holding TxLock */
       FlushPendingReads(d);
@@ -895,7 +922,9 @@ static BOOLEAN HandleCamGpioCtrlLocked(
   if (!reqIn || !resp) return FALSE;
   reqCopy = *reqIn; /* METHOD_BUFFERED aliases input & output SystemBuffer! */
   RtlZeroMemory(resp, sizeof(*resp));
-  if (!d || !d->Running || !d->BankVa[MTK_CONNSYS_REG_GPIO] || !d->BankVa[MTK_CONNSYS_REG_SPM]) {
+  /* Allow camera GPIO/SPM proxy even when Bluetooth is idle in D3: GPIO/SPM MMIO
+   * remains mapped from PrepareHardware through ReleaseHardware. */
+  if (!d || !d->HardwareReady || !d->BankVa[MTK_CONNSYS_REG_GPIO] || !d->BankVa[MTK_CONNSYS_REG_SPM]) {
     return FALSE;
   }
 
@@ -995,7 +1024,8 @@ static BOOLEAN HandleUsbDrvbusCtrlLocked(
   if (!reqIn || !resp) return FALSE;
   op = reqIn->Op; /* Copy before overwriting shared METHOD_BUFFERED buffer */
   RtlZeroMemory(resp, sizeof(*resp));
-  if (!d || !d->Running || !d->BankVa[MTK_CONNSYS_REG_GPIO]) return FALSE;
+  /* Allow USB DRVBUS GPIO 86 proxy even when Bluetooth is idle in D3. */
+  if (!d || !d->HardwareReady || !d->BankVa[MTK_CONNSYS_REG_GPIO]) return FALSE;
 
   if (op == MTK_BT6631_DRVBUS_OP_LOW || op == MTK_BT6631_DRVBUS_OP_HIGH) {
     /* Ensure GPIO 86 Mode 0 (GPIO) in reg 0x3A0 bits [27:24] */
@@ -1101,7 +1131,9 @@ VOID MtkBt6631CtlIoInternalDeviceControl(
   MTK_BT6631_DEV_CTX *d = ctl->Parent;
   uint32_t state, state2, gates = 0;
   WdfSpinLockAcquire(d->TxLock);
-  BOOLEAN ready = d->Running && HwRead32(d, MTK_CONNSYS_REG_SPM, MTK_CONNSYS_SPM_PWR_STATUS, &state) &&
+  /* Allow Mali GPU display-power SPM query even when Bluetooth is idle in D3:
+   * SPM & INFRACFG_AO MMIO stay mapped from PrepareHardware through ReleaseHardware. */
+  BOOLEAN ready = d->HardwareReady && HwRead32(d, MTK_CONNSYS_REG_SPM, MTK_CONNSYS_SPM_PWR_STATUS, &state) &&
                   HwRead32(d, MTK_CONNSYS_REG_SPM, MTK_CONNSYS_SPM_PWR_STATUS_2ND, &state2) &&
                   (!includeGce || HwRead32(d, MTK_CONNSYS_REG_INFRACFG_AO, MTK_BT6631_INFRA_CG0_STA, &gates));
   WdfSpinLockRelease(d->TxLock);
@@ -1132,15 +1164,50 @@ static NTSTATUS ConfigureDisplayPowerQueue(WDFDEVICE Device) {
   return st;
 }
 
+static NTSTATUS NTAPI OnBtPowerSetting(
+  _In_ LPCGUID SettingGuid,
+  _In_reads_bytes_(ValueLength) PVOID Value,
+  _In_ ULONG ValueLength,
+  _Inout_opt_ PVOID Ctx)
+{
+  MTK_BT6631_DEV_CTX *d = (MTK_BT6631_DEV_CTX *)Ctx;
+  ULONG val;
+  LONG next;
+  if (!d || !SettingGuid || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+  val = *(const ULONG *)Value;
+  if (RtlEqualMemory(SettingGuid, &gBtConsoleDisplayGuid, sizeof(GUID))) {
+    next = (val == 0U) ? 1 : 0;
+    if (InterlockedExchange(&d->DisplayOff, next) != next && next == 0 && d->Running && d->RxPollTimer) {
+      d->LastActivityMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
+      if (d->RxIdleTimer) (VOID)WdfTimerStop(d->RxIdleTimer, FALSE);
+      WdfTimerStart(d->RxPollTimer, WDF_REL_TIMEOUT_IN_MS(MTK_BT6631_POLL_MS));
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
 VOID MtkBt6631RxPollTimer(WDFTIMER Timer) {
   MTK_BT6631_DEV_CTX *d = MtkBt6631DevCtx(WdfTimerGetParentObject(Timer));
+  BOOLEAN gotRx = FALSE;
+  ULONGLONG nowMs;
   if (!d || !d->Running) return;
   WdfSpinLockAcquire(d->TxLock);
-  DrainRxWire(d);
+  gotRx = DrainRxWire(d);
   WdfSpinLockRelease(d->TxLock);
   FlushPendingReads(d);
   if (d->Running) {
-    WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(MTK_BT6631_POLL_MS));
+    BOOLEAN dispOff = (InterlockedCompareExchange(&d->DisplayOff, 0, 0) != 0) ? TRUE : FALSE;
+    nowMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
+    if (gotRx || (nowMs - d->LastActivityMs) < 1000ULL || !d->RxIdleTimer) {
+      if (d->RxIdleTimer) (VOID)WdfTimerStop(d->RxIdleTimer, FALSE);
+      WdfTimerStart(d->RxPollTimer, WDF_REL_TIMEOUT_IN_MS(MTK_BT6631_POLL_MS));
+    } else if (dispOff) {
+      if (d->RxPollTimer) (VOID)WdfTimerStop(d->RxPollTimer, FALSE);
+      WdfTimerStart(d->RxIdleTimer, WDF_REL_TIMEOUT_IN_MS(MTK_BT6631_IDLE_OFF_POLL_MS));
+    } else {
+      if (d->RxPollTimer) (VOID)WdfTimerStop(d->RxPollTimer, FALSE);
+      WdfTimerStart(d->RxIdleTimer, WDF_REL_TIMEOUT_IN_MS(MTK_BT6631_IDLE_ON_POLL_MS));
+    }
   }
 }
 
@@ -1249,6 +1316,7 @@ NTSTATUS MtkBt6631PrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLI
       WriteDiagDword(drv, L"DiagPwrOn", info.PwrStatusOn ? 1u : 0u);
       FlushDiagBreadcrumbs(d, 6u);
     }
+    d->HardwareReady = TRUE;
     return STATUS_SUCCESS;
   }
 #endif
@@ -1260,7 +1328,14 @@ NTSTATUS MtkBt6631D0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState
 
   WdfSpinLockAcquire(d->TxLock);
   d->Running = TRUE;
+  d->LastActivityMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
   WdfSpinLockRelease(d->TxLock);
+
+  InterlockedExchange(&d->DisplayOff, 0);
+  if (!d->ConsoleCallback) {
+    (VOID)PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Device),
+                                         &gBtConsoleDisplayGuid, OnBtPowerSetting, d, &d->ConsoleCallback);
+  }
 
   FlushDiagBreadcrumbs(d, 7u);
 #ifdef MTK_BT6631_VM_TEST
@@ -1275,10 +1350,16 @@ NTSTATUS MtkBt6631D0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState) {
   MTK_BT6631_DEV_CTX *d = MtkBt6631DevCtx(Device);
   UNREFERENCED_PARAMETER(TargetState);
 
+  if (d->ConsoleCallback) {
+    (VOID)PoUnregisterPowerSettingCallback(d->ConsoleCallback);
+    d->ConsoleCallback = NULL;
+  }
+
   WdfSpinLockAcquire(d->TxLock);
   d->Running = FALSE;
   WdfSpinLockRelease(d->TxLock);
   WdfTimerStop(d->RxPollTimer, TRUE);
+  if (d->RxIdleTimer) WdfTimerStop(d->RxIdleTimer, TRUE);
   FlushDiagBreadcrumbs(d, 98u);
   return STATUS_SUCCESS;
 }
@@ -1291,11 +1372,13 @@ NTSTATUS MtkBt6631ReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated) {
 #ifdef MTK_BT6631_DISPLAY_POWER_PROVIDER
   WdfSpinLockAcquire(d->TxLock);
 #endif
+  d->HardwareReady = FALSE;
   d->Running = FALSE;
 #ifdef MTK_BT6631_DISPLAY_POWER_PROVIDER
   WdfSpinLockRelease(d->TxLock);
 #endif
   WdfTimerStop(d->RxPollTimer, TRUE);
+  if (d->RxIdleTimer) WdfTimerStop(d->RxIdleTimer, TRUE);
   FlushDiagBreadcrumbs(d, 99u);
 
   if (d->ControlDevice) {
@@ -1367,13 +1450,22 @@ NTSTATUS MtkBt6631DeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
   st = WdfSpinLockCreate(&attrs, &d->TxLock);
   if (!NT_SUCCESS(st)) return st;
 
-  /* Dispatch-level one-shot timer (2 ms) so RX polling has zero work-item latency */
+  /* Dispatch-level adaptive RX timers: 2 ms active burst, coalesced 50/500 ms idle */
   WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
   attrs.ParentObject   = device;
   attrs.ExecutionLevel = WdfExecutionLevelDispatch;
   WDF_TIMER_CONFIG_INIT(&tcfg, MtkBt6631RxPollTimer);
   tcfg.AutomaticSerialization = FALSE;
   st = WdfTimerCreate(&tcfg, &attrs, &d->RxPollTimer);
+  if (!NT_SUCCESS(st)) return st;
+
+  WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+  attrs.ParentObject   = device;
+  attrs.ExecutionLevel = WdfExecutionLevelDispatch;
+  WDF_TIMER_CONFIG_INIT(&tcfg, MtkBt6631RxPollTimer);
+  tcfg.AutomaticSerialization = FALSE;
+  tcfg.TolerableDelay = 100;
+  st = WdfTimerCreate(&tcfg, &attrs, &d->RxIdleTimer);
   if (!NT_SUCCESS(st)) return st;
 
   /* Parallel default queue so WRITE_HCI and READ_HCI never block each other */
@@ -1415,6 +1507,7 @@ NTSTATUS MtkBt6631DeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
         if (NT_SUCCESS(WdfDeviceCreate(&ctlInit, &ctlAttrs, &d->ControlDevice))) {
           MtkBt6631CtlCtx(d->ControlDevice)->Parent = d;
           WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchSequential);
+          qcfg.PowerManaged = WdfFalse;
           qcfg.EvtIoDeviceControl = MtkBt6631CtlIoDeviceControl;
           if (NT_SUCCESS(WdfIoQueueCreate(d->ControlDevice, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, NULL)) &&
               NT_SUCCESS(WdfDeviceCreateSymbolicLink(d->ControlDevice, &ctlLink))) {

@@ -9,7 +9,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Bluetooth
 ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
 Provider    = %ManufacturerName%
-DriverVer   = 12/20/2026,0.1.0.14
+DriverVer   = 12/28/2026,0.1.0.16
 CatalogFile = mtkbt6631.cat
 PnpLockdown = 1
 

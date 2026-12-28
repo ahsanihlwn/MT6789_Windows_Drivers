@@ -11,11 +11,13 @@
 #define MTK_CPUFREQ_POLL_INTERVAL_MS   50U
 #define MTK_CPUFREQ_MAX_CPUS           16
 
+/* GUID_CONSOLE_DISPLAY_STATE ({6fe69556-704a-47a0-8f24-c28d936fda47}):
+ * 0 = Display OFF (blank / Modern Standby screen-off), 1 = ON, 2 = DIM.
+ * Note: Do NOT register {02731015-4510-4526-99E6-E5A17EBD1AEA} as a "low-power
+ * epoch" flag — per WDK wdm.h/ntpoapi.h that GUID is GUID_MONITOR_POWER_ON
+ * (1 = Monitor ON, 0 = Monitor OFF), whose polarity is inverted! */
 static const GUID gCpuFreqConsoleDisplayGuid = {
     0x6FE69556U, 0x704AU, 0x47A0U, { 0x8FU, 0x24U, 0xC2U, 0x8DU, 0x93U, 0x6FU, 0xDAU, 0x47U }
-};
-static const GUID gCpuFreqLowPowerEpochGuid = {
-    0x02731015U, 0x4510U, 0x4526U, { 0x99U, 0xE6U, 0xE5U, 0xA1U, 0x7EU, 0xBDU, 0x1AU, 0xEAU }
 };
 #define MTK_CPUFREQ_A55_FIRST_CPU          0
 #define MTK_CPUFREQ_A55_CPU_COUNT          6
@@ -91,9 +93,7 @@ typedef struct _CPUFREQ_CONTEXT {
     ULONG ManualA76Mhz;
 
     PVOID ConsoleCallbackHandle;
-    PVOID LowPowerCallbackHandle;
     volatile LONG DisplayOff;
-    volatile LONG LowPowerEpoch;
 
     PCALLBACK_OBJECT ThermalCallback;
     LONG ThermalMilliC;
@@ -185,7 +185,9 @@ static BOOLEAN WriteClusterRowChecked(CPU_CLUSTER_RUNTIME *Cl, ULONG TargetRow)
     }
     ULONG Status = READ_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_STATUS_OFFSET));
     ULONG Enable = READ_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_ENABLE_OFFSET));
-    if (Status == 0xFFFFFFFFU || (Status & MTK_CPUFREQ_READY_MASK) != MTK_CPUFREQ_READY_MASK || Enable != 1U) {
+    if (Status == 0xFFFFFFFFU || Enable == 0xFFFFFFFFU ||
+        (Status & MTK_CPUFREQ_READY_MASK) != MTK_CPUFREQ_READY_MASK ||
+        (Enable & 1U) != 1U) {
         Cl->VerifyFaults++;
         return FALSE;
     }
@@ -250,8 +252,9 @@ static VOID PollThermal(CPUFREQ_CONTEXT *Ctx)
         RtlZeroMemory(&sample, sizeof(sample));
         sample.Sensor.Size = sizeof(sample);
         sample.Sensor.Version = 2;
+        sample.Sensor.Status = MtkGpuThermalNotSampling;
         ExNotifyCallback(Ctx->ThermalCallback, &sample, NULL);
-        if (sample.Sensor.Status == MtkGpuThermalValid) {
+        if (sample.Sensor.Status == MtkGpuThermalValid && sample.SampleQpc != 0ULL) {
             LONG MaxMilliC = sample.Sensor.MilliC1 >= sample.Sensor.MilliC2
                                  ? sample.Sensor.MilliC1 : sample.Sensor.MilliC2;
             Ctx->ThermalMilliC = MaxMilliC;
@@ -264,6 +267,11 @@ static VOID PollThermal(CPUFREQ_CONTEXT *Ctx)
                 Ctx->ThermalCapA76Mhz = 2200U;
             }
             return;
+        }
+        /* Re-open callback on next poll if LVTS Thermal restarted and unlinked old object. */
+        if (sample.SampleQpc == 0ULL && sample.Sensor.Status == MtkGpuThermalNotSampling) {
+            ObDereferenceObject(Ctx->ThermalCallback);
+            Ctx->ThermalCallback = NULL;
         }
     }
 
@@ -367,15 +375,9 @@ static NTSTATUS NTAPI OnPowerSettingCallback(
     }
     ULONG Val = *(const ULONG *)Value;
     if (RtlEqualMemory(SettingGuid, &gCpuFreqConsoleDisplayGuid, sizeof(GUID))) {
-        /* 0 = Display OFF, 1 = ON, 2 = DIM */
+        /* GUID_CONSOLE_DISPLAY_STATE: 0 = Display OFF, 1 = ON, 2 = DIM */
         LONG NewOff = (Val == 0U) ? 1 : 0;
         if (InterlockedExchange(&Ctx->DisplayOff, NewOff) != NewOff && Ctx->Running) {
-            WdfWorkItemEnqueue(Ctx->WorkItem);
-        }
-    } else if (RtlEqualMemory(SettingGuid, &gCpuFreqLowPowerEpochGuid, sizeof(GUID))) {
-        /* 1 = Entered Modern Standby (S0ix Low Power Epoch), 0 = Exited */
-        LONG NewLpe = (Val != 0U) ? 1 : 0;
-        if (InterlockedExchange(&Ctx->LowPowerEpoch, NewLpe) != NewLpe && Ctx->Running) {
             WdfWorkItemEnqueue(Ctx->WorkItem);
         }
     }
@@ -394,12 +396,23 @@ static VOID OnGovernorWork(WDFWORKITEM WorkItem)
     }
 
     Ctx->PollCount++;
-    LONG IsLowPower = InterlockedCompareExchange(&Ctx->LowPowerEpoch, 0, 0);
-    LONG IsDispOff  = InterlockedCompareExchange(&Ctx->DisplayOff, 0, 0);
+    LONG IsDispOff = InterlockedCompareExchange(&Ctx->DisplayOff, 0, 0);
 
-    /* When screen is OFF or in S0ix, evaluate every 6th tick (~300 ms) using the
-     * single periodic timer so there is zero timer-rearm race and low overhead. */
-    if ((IsLowPower != 0 || IsDispOff != 0) && (Ctx->PollCount % 6U) != 0U) {
+    if (IsDispOff != 0) {
+        /* Display OFF / Modern Standby screen-off: stop periodic 50 ms polling (0 Hz)
+         * and drop immediately to safe mid-low floors (800 MHz A55 / 950 MHz A76).
+         * Re-check DisplayOff before returning so a concurrent Display ON transition
+         * can never leave the governor stalled with its timer stopped. */
+        (VOID)WdfTimerStop(Ctx->Timer, FALSE);
+        if (Ctx->Mode == MtkCpuFreqModeAuto) {
+            UpdateClusterAuto(&Ctx->Cluster[1], 950U, 0U);
+            UpdateClusterAuto(&Ctx->Cluster[0], 800U, 0U);
+        }
+        Ctx->HavePrevSppi = FALSE;
+        if (Ctx->Running &&
+            InterlockedCompareExchange(&Ctx->DisplayOff, 0, 0) == 0) {
+            WdfTimerStart(Ctx->Timer, WDF_REL_TIMEOUT_IN_MS(MTK_CPUFREQ_POLL_INTERVAL_MS));
+        }
         ExReleaseFastMutex(&Ctx->HwMutex);
         return;
     }
@@ -411,40 +424,32 @@ static VOID OnGovernorWork(WDFWORKITEM WorkItem)
     SampleCpuBusy(Ctx);
 
     if (Ctx->Mode == MtkCpuFreqModeAuto) {
-        if (IsLowPower != 0 || IsDispOff != 0) {
-            /* Display OFF / S0ix: safe mid-low floors (800 MHz A55 / 950 MHz A76).
-             * Avoids Row-15 500/725 MHz Vproc droop on wake bursts while saving power. */
-            ULONG A55Target = (Ctx->Cluster[0].MaxCoreBusyPct >= 75U) ? 1200U : 800U;
-            UpdateClusterAuto(&Ctx->Cluster[1], 950U, 2U);
-            UpdateClusterAuto(&Ctx->Cluster[0], A55Target, 3U);
-        } else {
-            /* Display ON: restore proven smooth 0.1.0.1 floors (1000 MHz A55 / 1200 MHz A76)
-             * so Mali-G57 GPU & DWM never starve or stutter, with instant turbo to 2000/2200 MHz. */
-            ULONG A76Busy = Ctx->Cluster[1].MaxCoreBusyPct;
-            ULONG A76Target = 1200U;
-            if (A76Busy >= 45U) {
-                A76Target = 2200U;
-            } else if (A76Busy >= 25U) {
-                A76Target = 1900U;
-            } else if (A76Busy >= 10U) {
-                A76Target = 1600U;
-            }
-            if (A76Target > Ctx->ThermalCapA76Mhz) {
-                A76Target = Ctx->ThermalCapA76Mhz;
-            }
-            UpdateClusterAuto(&Ctx->Cluster[1], A76Target, 6U);
-
-            ULONG A55Busy = Ctx->Cluster[0].MaxCoreBusyPct;
-            ULONG A55Target = 1000U;
-            if (A55Busy >= 45U) {
-                A55Target = 2000U;
-            } else if (A55Busy >= 25U) {
-                A55Target = 1700U;
-            } else if (A55Busy >= 12U) {
-                A55Target = 1400U;
-            }
-            UpdateClusterAuto(&Ctx->Cluster[0], A55Target, 8U);
+        /* Display ON: restore proven smooth floors (1000 MHz A55 / 1200 MHz A76)
+         * so Mali-G57 GPU & DWM never starve or stutter, with instant turbo to 2000/2200 MHz. */
+        ULONG A76Busy = Ctx->Cluster[1].MaxCoreBusyPct;
+        ULONG A76Target = 1200U;
+        if (A76Busy >= 45U) {
+            A76Target = 2200U;
+        } else if (A76Busy >= 25U) {
+            A76Target = 1900U;
+        } else if (A76Busy >= 10U) {
+            A76Target = 1600U;
         }
+        if (A76Target > Ctx->ThermalCapA76Mhz) {
+            A76Target = Ctx->ThermalCapA76Mhz;
+        }
+        UpdateClusterAuto(&Ctx->Cluster[1], A76Target, 6U);
+
+        ULONG A55Busy = Ctx->Cluster[0].MaxCoreBusyPct;
+        ULONG A55Target = 1000U;
+        if (A55Busy >= 45U) {
+            A55Target = 2000U;
+        } else if (A55Busy >= 25U) {
+            A55Target = 1700U;
+        } else if (A55Busy >= 12U) {
+            A55Target = 1400U;
+        }
+        UpdateClusterAuto(&Ctx->Cluster[0], A55Target, 8U);
     } else {
         /* Manual bounded mode (still thermally capped on A76!). */
         if (Ctx->ManualA76Mhz > 0 && Ctx->Cluster[1].Active) {
@@ -457,6 +462,11 @@ static VOID OnGovernorWork(WDFWORKITEM WorkItem)
         if (Ctx->ManualA55Mhz > 0 && Ctx->Cluster[0].Active) {
             WriteClusterRowChecked(&Ctx->Cluster[0], FindRowForMhz(&Ctx->Cluster[0], Ctx->ManualA55Mhz));
         }
+    }
+
+    if (Ctx->Running &&
+        InterlockedCompareExchange(&Ctx->DisplayOff, 0, 0) == 0) {
+        WdfTimerStart(Ctx->Timer, WDF_REL_TIMEOUT_IN_MS(MTK_CPUFREQ_POLL_INTERVAL_MS));
     }
 
     ExReleaseFastMutex(&Ctx->HwMutex);
@@ -475,39 +485,55 @@ static BOOLEAN InitCluster(CPU_CLUSTER_RUNTIME *Cl, BOOLEAN AllowEnable)
 {
     ULONG Status = READ_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_STATUS_OFFSET));
     ULONG Enable = READ_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_ENABLE_OFFSET));
-    ULONG Request = READ_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_PERFORMANCE_REQUEST_OFFSET));
 
-    if (Status == 0xFFFFFFFFU || (Status & MTK_CPUFREQ_READY_MASK) != MTK_CPUFREQ_READY_MASK) {
+    if (Status == 0xFFFFFFFFU || Enable == 0xFFFFFFFFU) {
         return FALSE;
     }
-    if (!DecodeLut(Cl->Base, Cl) || Request >= Cl->LutCount) {
+    if (!DecodeLut(Cl->Base, Cl)) {
         return FALSE;
     }
     Cl->OriginalEnable = Enable;
-    Cl->OriginalRow = Request;
-    Cl->CurrentRow = Request;
-    Cl->TargetRow = Request;
 
-    if (Enable == 0U && AllowEnable) {
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_ENABLE_OFFSET), 1U);
+    if ((Enable & 1U) == 0U && AllowEnable) {
+        WRITE_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_ENABLE_OFFSET), Enable | 1U);
         BOOLEAN Ready = FALSE;
         for (ULONG Poll = 0; Poll < MTK_CPUFREQ_ENABLE_POLLS; ++Poll) {
             ULONG S = READ_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_STATUS_OFFSET));
             ULONG E = READ_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_ENABLE_OFFSET));
-            if (S != 0xFFFFFFFFU && (S & MTK_CPUFREQ_READY_MASK) == MTK_CPUFREQ_READY_MASK && E == 1U) {
+            if (S != 0xFFFFFFFFU && E != 0xFFFFFFFFU &&
+                (S & MTK_CPUFREQ_READY_MASK) == MTK_CPUFREQ_READY_MASK &&
+                (E & 1U) == 1U) {
                 Ready = TRUE;
                 break;
             }
             KeStallExecutionProcessor(1000);
         }
         if (!Ready) {
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_ENABLE_OFFSET), 0U);
+            WRITE_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_ENABLE_OFFSET), Cl->OriginalEnable);
             return FALSE;
         }
-    } else if (Enable != 1U) {
+    } else if ((Enable & 1U) != 1U || (Status & MTK_CPUFREQ_READY_MASK) != MTK_CPUFREQ_READY_MASK) {
         return FALSE;
     }
 
+    ULONG Request = READ_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_PERFORMANCE_REQUEST_OFFSET));
+    if (Request >= Cl->LutCount) {
+        ULONG TailWord = (Request < MTK_CPUFREQ_MAX_ROWS)
+            ? READ_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_TABLE_OFFSET + Request * MTK_CPUFREQ_LUT_STRIDE))
+            : 0xFFFFFFFFU;
+        if (TailWord == Cl->LutWords[Cl->LutCount - 1]) {
+            Request = Cl->LutCount - 1;
+        } else {
+            if ((Cl->OriginalEnable & 1U) == 0U) {
+                WRITE_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_ENABLE_OFFSET), Cl->OriginalEnable);
+            }
+            return FALSE;
+        }
+    }
+
+    Cl->OriginalRow = Request;
+    Cl->CurrentRow = Request;
+    Cl->TargetRow = Request;
     Cl->Active = TRUE;
     return TRUE;
 }
@@ -523,8 +549,8 @@ static VOID RestoreCluster(CPU_CLUSTER_RUNTIME *Cl)
         Cl->CurrentRow = Cl->OriginalRow;
         Cl->TargetRow = Cl->OriginalRow;
     }
-    if (Cl->OriginalEnable == 0U) {
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_ENABLE_OFFSET), 0U);
+    if ((Cl->OriginalEnable & 1U) == 0U) {
+        WRITE_REGISTER_ULONG((volatile ULONG *)(Cl->Base + MTK_CPUFREQ_LUT_ENABLE_OFFSET), Cl->OriginalEnable);
     }
     Cl->Active = FALSE;
 }
@@ -572,9 +598,17 @@ static NTSTATUS PrepareHardware(WDFDEVICE Device, WDFCMRESLIST Raw, WDFCMRESLIST
     Ctx->Cluster[0].DivReg = Ctx->McucfgDivBase + 0;
     Ctx->Cluster[1].DivReg = Ctx->McucfgDivBase + 4;
 
-    if (!InitCluster(&Ctx->Cluster[0], FALSE) || !InitCluster(&Ctx->Cluster[1], TRUE)) {
-        ReleaseHardware(Device, Translated);
-        return STATUS_DEVICE_NOT_READY;
+    BOOLEAN Cl0Ok = InitCluster(&Ctx->Cluster[0], TRUE);
+    BOOLEAN Cl1Ok = InitCluster(&Ctx->Cluster[1], TRUE);
+    if (!Cl0Ok && !Cl1Ok) {
+        ULONG St0 = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->Cluster[0].Base + MTK_CPUFREQ_LUT_STATUS_OFFSET));
+        ULONG St1 = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->Cluster[1].Base + MTK_CPUFREQ_LUT_STATUS_OFFSET));
+        if (St0 == 0xFFFFFFFFU && St1 == 0xFFFFFFFFU) {
+            ReleaseHardware(Device, Translated);
+            return STATUS_DEVICE_NOT_READY;
+        }
+        /* Keep strictly read-only telemetry active (Cluster[*].Active == FALSE:
+         * zero hardware writes) so mtkcpustat exposes live En/St/Row/PLL/LUT. */
     }
 
     Ctx->Mode = MtkCpuFreqModeAuto;
@@ -613,6 +647,7 @@ static NTSTATUS EnterD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
     CPUFREQ_CONTEXT *Ctx = CpuFreqContext(Device);
     ExAcquireFastMutex(&Ctx->HwMutex);
     Ctx->HavePrevSppi = FALSE;
+    InterlockedExchange(&Ctx->DisplayOff, 0);
     Ctx->Running = TRUE;
     ExReleaseFastMutex(&Ctx->HwMutex);
 
@@ -622,13 +657,6 @@ static NTSTATUS EnterD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState)
                                              OnPowerSettingCallback,
                                              Ctx,
                                              &Ctx->ConsoleCallbackHandle);
-    }
-    if (!Ctx->LowPowerCallbackHandle) {
-        (VOID)PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Device),
-                                             &gCpuFreqLowPowerEpochGuid,
-                                             OnPowerSettingCallback,
-                                             Ctx,
-                                             &Ctx->LowPowerCallbackHandle);
     }
 
     WdfTimerStart(Ctx->Timer, WDF_REL_TIMEOUT_IN_MS(MTK_CPUFREQ_POLL_INTERVAL_MS));
@@ -643,10 +671,6 @@ static NTSTATUS ExitD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
         (VOID)PoUnregisterPowerSettingCallback(Ctx->ConsoleCallbackHandle);
         Ctx->ConsoleCallbackHandle = NULL;
     }
-    if (Ctx->LowPowerCallbackHandle) {
-        (VOID)PoUnregisterPowerSettingCallback(Ctx->LowPowerCallbackHandle);
-        Ctx->LowPowerCallbackHandle = NULL;
-    }
     ExAcquireFastMutex(&Ctx->HwMutex);
     Ctx->Running = FALSE;
     ExReleaseFastMutex(&Ctx->HwMutex);
@@ -654,11 +678,17 @@ static NTSTATUS ExitD0(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState)
     WdfWorkItemFlush(Ctx->WorkItem);
 
     ExAcquireFastMutex(&Ctx->HwMutex);
-    if (Ctx->Cluster[1].Active && Ctx->Cluster[1].OriginalRow < Ctx->Cluster[1].LutCount) {
-        WriteClusterRowChecked(&Ctx->Cluster[1], Ctx->Cluster[1].OriginalRow);
-    }
-    if (Ctx->Cluster[0].Active && Ctx->Cluster[0].OriginalRow < Ctx->Cluster[0].LutCount) {
-        WriteClusterRowChecked(&Ctx->Cluster[0], Ctx->Cluster[0].OriginalRow);
+    if (TargetState == WdfPowerDeviceD3Final) {
+        if (Ctx->Cluster[1].Active && Ctx->Cluster[1].OriginalRow < Ctx->Cluster[1].LutCount) {
+            WriteClusterRowChecked(&Ctx->Cluster[1], Ctx->Cluster[1].OriginalRow);
+        }
+        if (Ctx->Cluster[0].Active && Ctx->Cluster[0].OriginalRow < Ctx->Cluster[0].LutCount) {
+            WriteClusterRowChecked(&Ctx->Cluster[0], Ctx->Cluster[0].OriginalRow);
+        }
+    } else if (Ctx->Mode == MtkCpuFreqModeAuto) {
+        /* Transient Modern Standby D3: stay on low floor instead of ramping UP to boot clock. */
+        UpdateClusterAuto(&Ctx->Cluster[1], 950U, 0U);
+        UpdateClusterAuto(&Ctx->Cluster[0], 800U, 0U);
     }
     ExReleaseFastMutex(&Ctx->HwMutex);
     return STATUS_SUCCESS;
@@ -817,8 +847,8 @@ static NTSTATUS AddDevice(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     }
 
     WDF_TIMER_CONFIG TimerCfg;
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&TimerCfg, OnTimer, MTK_CPUFREQ_POLL_INTERVAL_MS);
-    TimerCfg.TolerableDelay = 0;
+    WDF_TIMER_CONFIG_INIT(&TimerCfg, OnTimer);
+    TimerCfg.TolerableDelay = 10;
     TimerCfg.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES TimerAttrs;
     WDF_OBJECT_ATTRIBUTES_INIT(&TimerAttrs);

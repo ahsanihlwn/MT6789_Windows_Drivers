@@ -58,7 +58,12 @@ typedef struct _MTK_WIFI6631_DEVICE_CTX {
   WDFWORKITEM        DisconnectWorkItem;
   WDFWORKITEM        ResetWorkItem;
   WDFWORKITEM        KeyWorkItem;
+  WDFWORKITEM        PowerSaveWorkItem;
   WDFTIMER           RxPollTimer;
+  WDFTIMER           RxIdleTimer;
+  PVOID              ConsoleCallback;
+  volatile LONG      DisplayOff;
+  UINT8              ActivePsProfile;
 
   volatile UCHAR    *WpdmaVa;
   ULONG              WpdmaLen;
@@ -576,11 +581,22 @@ static VOID ExecuteLiveScan(PMTK_WIFI6631_DEVICE_CTX Ctx, BOOLEAN ForceLive) {
 
   BeginHwControlSection(Ctx);
   if (Ctx->FwDownloadOk && Ctx->RadioSwOn && Ctx->RadioHwOn) {
+    if (Ctx->WifiDev.StaConnected && Ctx->ActivePsProfile != 0u) {
+      if (MtkWifi6631SetPowerSaveProfile(&Ctx->WifiDev, 0u)) {
+        Ctx->ActivePsProfile = 0u;
+        WriteDiagDword(L"ActivePsProfile", 0u);
+      }
+    }
     ok = MtkWifi6631ScanNetworks(&Ctx->WifiDev, true, localList,
                                   MTK_WIFI6631_MAX_SCAN_BSS, &count,
                                   Ctx->WifiDev.StaConnected ? 3200u : 4500u) ? TRUE : FALSE;
   }
   EndHwControlSection(Ctx, TRUE);
+
+  if (Ctx->Running && Ctx->WifiDev.StaConnected && Ctx->PowerSaveWorkItem &&
+      InterlockedCompareExchange(&Ctx->DisplayOff, 0, 0) != 0) {
+    WdfWorkItemEnqueue(Ctx->PowerSaveWorkItem);
+  }
 
   if (count > 0u) {
     Ctx->LastLiveScanMs = nowMs;
@@ -927,8 +943,10 @@ static VOID EvtConnectWorkItem(WDFWORKITEM WorkItem) {
   req.ExtraAssocIes    = mergedIes;
   req.ExtraAssocIesLen = mergedIesLen;
 
-  /* Pause RX timer & clear stale keys/SW RX FIFO before joining */
-  WdfTimerStop(ctx->RxPollTimer, TRUE);
+  /* Pause BOTH active and idle RX timers & clear stale keys/SW RX FIFO before joining */
+  if (ctx->RxPollTimer) WdfTimerStop(ctx->RxPollTimer, TRUE);
+  if (ctx->RxIdleTimer) WdfTimerStop(ctx->RxIdleTimer, TRUE);
+  ctx->ActivePsProfile       = 0u;
   ctx->PairwiseKeyInstalled  = FALSE;
   ctx->GroupKeyInstalled     = FALSE;
   ctx->ActiveAuthAlgo        = parsed->AuthAlgo;
@@ -999,10 +1017,17 @@ static VOID EvtConnectWorkItem(WDFWORKITEM WorkItem) {
       ainfo.AssocStatus = 0u; /* WDI_ASSOC_STATUS_SUCCESS */
       ainfo.StatusCode  = 0u;
 
-      /* Arm hardware RX interrupt + 25ms safety-net poll BEFORE indicating AssocResult
-       * so Windows wlansvc immediately receives 4-way EAPOL (0x888E) frames! */
+      /* Arm hardware RX interrupt + adaptive safety-net poll BEFORE indicating AssocResult
+       * so Windows wlansvc immediately receives 4-way EAPOL (0x888E) frames!
+       * Only enter PS immediately on OPEN networks; WPA/WPA2 waits until PairwiseKeyInstalled. */
       UpdateWpdmaRxIrqMask(ctx, TRUE);
+      ctx->ActivePsProfile = 0u;
+      if (ctx->RxIdleTimer) (VOID)WdfTimerStop(ctx->RxIdleTimer, FALSE);
       WdfTimerStart(ctx->RxPollTimer, WDF_REL_TIMEOUT_IN_MS(25));
+      if (ctx->PowerSaveWorkItem && !req.IsWpa2 &&
+          InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) != 0) {
+        WdfWorkItemEnqueue(ctx->PowerSaveWorkItem);
+      }
 
       WriteDiagDword(L"ConnectIndStep", 1u);
       tlvLen = MtkWifi6631WdiBuildAssociationResultTlv(indBuf, 4096u, &ainfo);
@@ -1080,8 +1105,10 @@ static VOID EvtDisconnectWorkItem(WDFWORKITEM WorkItem) {
   UINT32 txId = ctx->PendingDisconnectTxId;
   BOOLEAN fromWdi = ctx->PendingDisconnectFromWdi;
 
-  WdfTimerStop(ctx->RxPollTimer, TRUE);
+  if (ctx->RxPollTimer) WdfTimerStop(ctx->RxPollTimer, TRUE);
+  if (ctx->RxIdleTimer) WdfTimerStop(ctx->RxIdleTimer, TRUE);
   UpdateWpdmaRxIrqMask(ctx, FALSE);
+  ctx->ActivePsProfile      = 0u;
   ctx->PairwiseKeyInstalled = FALSE;
   ctx->GroupKeyInstalled    = FALSE;
   ClearSwRxRing(ctx);
@@ -1153,6 +1180,12 @@ static VOID HandleCipherKeysCommand(PMTK_WIFI6631_DEVICE_CTX Ctx,
 
   WriteDiagDword(L"KeysInstalled",
                  (Ctx->PairwiseKeyInstalled ? 1u : 0u) | (Ctx->GroupKeyInstalled ? 2u : 0u));
+
+  /* Once 4-way handshake installs the pairwise key, honor Display OFF power save */
+  if (!IsDelete && Ctx->PairwiseKeyInstalled && Ctx->Running && Ctx->PowerSaveWorkItem &&
+      InterlockedCompareExchange(&Ctx->DisplayOff, 0, 0) != 0) {
+    WdfWorkItemEnqueue(Ctx->PowerSaveWorkItem);
+  }
 }
 
 static VOID EvtResetWorkItem(WDFWORKITEM WorkItem) {
@@ -1162,7 +1195,9 @@ static VOID EvtResetWorkItem(WDFWORKITEM WorkItem) {
   UINT32 txId = ctx->PendingResetTxId;
 
   if (ctx->RxPollTimer) WdfTimerStop(ctx->RxPollTimer, TRUE);
+  if (ctx->RxIdleTimer) WdfTimerStop(ctx->RxIdleTimer, TRUE);
   UpdateWpdmaRxIrqMask(ctx, FALSE);
+  ctx->ActivePsProfile      = 0u;
   ctx->PairwiseKeyInstalled = FALSE;
   ctx->GroupKeyInstalled    = FALSE;
   ClearSwRxRing(ctx);
@@ -1323,16 +1358,96 @@ static BOOLEAN DrainHardwareRxToSwFifo(PMTK_WIFI6631_DEVICE_CTX Ctx, PUINT32 Out
   return moreHw;
 }
 
+/* GUID_CONSOLE_DISPLAY_STATE (0=OFF, 1=ON, 2=DIM). */
+static const GUID gWifiConsoleDisplayGuid = {
+  0x6FE69556U, 0x704AU, 0x47A0U, { 0x8FU, 0x24U, 0xC2U, 0x8DU, 0x93U, 0x6FU, 0xDAU, 0x47U }
+};
+
+static VOID NTAPI EvtPowerSaveWorkItem(WDFWORKITEM WorkItem) {
+  WDFDEVICE dev = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+  PMTK_WIFI6631_DEVICE_CTX ctx = GetWifiDevCtx(dev);
+  uint8_t desiredProfile;
+  BOOLEAN psEligible;
+  if (!ctx || !ctx->Running) return;
+
+  /* Never enter Fast/Max PS before WPA2 4-way handshake finishes (OPEN networks ok). */
+  psEligible = (ctx->PairwiseKeyInstalled ||
+                ctx->ActiveAuthAlgo == MTK_WIFI6631_WDI_AUTH_ALGO_OPEN) ? TRUE : FALSE;
+
+  if (!psEligible) {
+    desiredProfile = 0u;
+  } else if (InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) != 0) {
+    desiredProfile = 1u; /* Fast PS during Display OFF / Modern Standby screen-off */
+  } else {
+    desiredProfile = 0u; /* CAM (Continuous Active Mode) during Display ON */
+  }
+
+  /* Use BeginHwControlSection / EndHwControlSection(TRUE) so WPDMA RX IRQs are
+   * cleanly quiesced during CMD 0x05 and ALWAYS re-unmasked afterward (zero IRQ leak). */
+  BeginHwControlSection(ctx);
+  if (ctx->Running && ctx->FwDownloadOk && ctx->WifiDev.StaConnected &&
+      ctx->ActivePsProfile != desiredProfile) {
+    if (MtkWifi6631SetPowerSaveProfile(&ctx->WifiDev, desiredProfile)) {
+      ctx->ActivePsProfile = desiredProfile;
+      WriteDiagDword(L"ActivePsProfile", (ULONG)desiredProfile);
+    }
+  }
+  EndHwControlSection(ctx, TRUE);
+
+  if (ctx->Running && ctx->WifiDev.StaConnected) {
+    if (desiredProfile == 0u) {
+      if (ctx->RxIdleTimer) (VOID)WdfTimerStop(ctx->RxIdleTimer, FALSE);
+      if (ctx->RxPollTimer) WdfTimerStart(ctx->RxPollTimer, WDF_REL_TIMEOUT_IN_MS(25));
+    } else if (ctx->HasIrq && ctx->RxIdleTimer) {
+      if (ctx->RxPollTimer) (VOID)WdfTimerStop(ctx->RxPollTimer, FALSE);
+      WdfTimerStart(ctx->RxIdleTimer, WDF_REL_TIMEOUT_IN_MS(500));
+    }
+  }
+}
+
+static NTSTATUS NTAPI OnWifiPowerSetting(
+  _In_ LPCGUID SettingGuid,
+  _In_reads_bytes_(ValueLength) PVOID Value,
+  _In_ ULONG ValueLength,
+  _Inout_opt_ PVOID Ctx)
+{
+  PMTK_WIFI6631_DEVICE_CTX ctx = (PMTK_WIFI6631_DEVICE_CTX)Ctx;
+  ULONG val;
+  LONG next;
+  if (!ctx || !SettingGuid || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+  val = *(const ULONG *)Value;
+  if (RtlEqualMemory(SettingGuid, &gWifiConsoleDisplayGuid, sizeof(GUID))) {
+    next = (val == 0U) ? 1 : 0;
+    if (InterlockedExchange(&ctx->DisplayOff, next) != next && ctx->Running && ctx->PowerSaveWorkItem) {
+      WdfWorkItemEnqueue(ctx->PowerSaveWorkItem);
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
 static VOID NTAPI EvtRxPollTimer(WDFTIMER Timer) {
   WDFDEVICE dev = (WDFDEVICE)WdfTimerGetParentObject(Timer);
   PMTK_WIFI6631_DEVICE_CTX ctx = GetWifiDevCtx(dev);
   UINT32 drained = 0u;
-  if (ctx && ctx->Running && ctx->WifiDev.StaConnected && ctx->HwControlBusy == 0) {
+  if (!ctx || !ctx->Running) return;
+  if (ctx->WifiDev.StaConnected && ctx->HwControlBusy == 0) {
     (void)MtkWifi6631TxWatchdogTick(&ctx->WifiDev);
   }
   (VOID)DrainHardwareRxToSwFifo(ctx, &drained);
   if (drained > 0u) {
     InterlockedIncrement(&ctx->PollTimerHits);
+  }
+  if (ctx->Running && ctx->WifiDev.StaConnected) {
+    BOOLEAN psEligible = (ctx->PairwiseKeyInstalled ||
+                          ctx->ActiveAuthAlgo == MTK_WIFI6631_WDI_AUTH_ALGO_OPEN) ? TRUE : FALSE;
+    BOOLEAN lowPwr = (InterlockedCompareExchange(&ctx->DisplayOff, 0, 0) != 0) ? TRUE : FALSE;
+    if (psEligible && lowPwr && ctx->HasIrq && ctx->RxIdleTimer) {
+      if (ctx->RxPollTimer) (VOID)WdfTimerStop(ctx->RxPollTimer, FALSE);
+      WdfTimerStart(ctx->RxIdleTimer, WDF_REL_TIMEOUT_IN_MS(500));
+    } else if (ctx->RxPollTimer) {
+      if (ctx->RxIdleTimer) (VOID)WdfTimerStop(ctx->RxIdleTimer, FALSE);
+      WdfTimerStart(ctx->RxPollTimer, WDF_REL_TIMEOUT_IN_MS(25));
+    }
   }
 }
 
@@ -2877,6 +2992,12 @@ static NTSTATUS NTAPI EvtDevicePrepareHardware(
 static NTSTATUS NTAPI EvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState) {
   PMTK_WIFI6631_DEVICE_CTX ctx = GetWifiDevCtx(Device);
 
+  InterlockedExchange(&ctx->DisplayOff, 0);
+  if (!ctx->ConsoleCallback) {
+    (VOID)PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Device),
+                                         &gWifiConsoleDisplayGuid, OnWifiPowerSetting, ctx, &ctx->ConsoleCallback);
+  }
+
   if (PreviousState != WdfPowerDeviceD3Final) {
     if (ctx->WpdmaVa && ctx->FwDownloadOk) {
       ULONG glo = WinWifiReadWpdma32(ctx, MTK_WIFI6631_WPDMA_GLO_CFG - 0x4000u);
@@ -2889,6 +3010,9 @@ static NTSTATUS NTAPI EvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE 
       if (ctx->RxPollTimer) {
         WdfTimerStart(ctx->RxPollTimer, WDF_REL_TIMEOUT_IN_MS(25));
       }
+      if (ctx->PowerSaveWorkItem) {
+        WdfWorkItemEnqueue(ctx->PowerSaveWorkItem);
+      }
     }
   } else {
     ctx->Running = 1u;
@@ -2900,8 +3024,15 @@ static NTSTATUS NTAPI EvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE T
   PMTK_WIFI6631_DEVICE_CTX ctx = GetWifiDevCtx(Device);
   UNREFERENCED_PARAMETER(TargetState);
 
+  if (ctx->ConsoleCallback) {
+    (VOID)PoUnregisterPowerSettingCallback(ctx->ConsoleCallback);
+    ctx->ConsoleCallback = NULL;
+  }
+
   ctx->Running = 0u;
   if (ctx->RxPollTimer) WdfTimerStop(ctx->RxPollTimer, TRUE);
+  if (ctx->RxIdleTimer) WdfTimerStop(ctx->RxIdleTimer, TRUE);
+  if (ctx->PowerSaveWorkItem) WdfWorkItemFlush(ctx->PowerSaveWorkItem);
   if (ctx->ScanWorkItem) WdfWorkItemFlush(ctx->ScanWorkItem);
   if (ctx->ConnectWorkItem) WdfWorkItemFlush(ctx->ConnectWorkItem);
   if (ctx->DisconnectWorkItem) WdfWorkItemFlush(ctx->DisconnectWorkItem);
@@ -2939,6 +3070,8 @@ static NTSTATUS NTAPI EvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Re
   if (gActiveWifiCtx == ctx) gActiveWifiCtx = NULL;
   ctx->Running = 0u;
   if (ctx->RxPollTimer) WdfTimerStop(ctx->RxPollTimer, TRUE);
+  if (ctx->RxIdleTimer) WdfTimerStop(ctx->RxIdleTimer, TRUE);
+  if (ctx->PowerSaveWorkItem) WdfWorkItemFlush(ctx->PowerSaveWorkItem);
   if (ctx->ScanWorkItem) WdfWorkItemFlush(ctx->ScanWorkItem);
   if (ctx->ConnectWorkItem) WdfWorkItemFlush(ctx->ConnectWorkItem);
   if (ctx->DisconnectWorkItem) WdfWorkItemFlush(ctx->DisconnectWorkItem);
@@ -3365,15 +3498,30 @@ static NTSTATUS NTAPI EvtDriverDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT Devic
   st = WdfWorkItemCreate(&wiCfg, &attrs, &ctx->KeyWorkItem);
   if (!NT_SUCCESS(st)) return st;
 
+  WDF_WORKITEM_CONFIG_INIT(&wiCfg, EvtPowerSaveWorkItem);
+  wiCfg.AutomaticSerialization = FALSE;
+  st = WdfWorkItemCreate(&wiCfg, &attrs, &ctx->PowerSaveWorkItem);
+  if (!NT_SUCCESS(st)) return st;
+
   {
     WDF_TIMER_CONFIG tCfg;
     WDF_OBJECT_ATTRIBUTES tAttrs;
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&tCfg, EvtRxPollTimer, 25u);
+    WDF_TIMER_CONFIG_INIT(&tCfg, EvtRxPollTimer);
     tCfg.AutomaticSerialization = FALSE;
+    tCfg.TolerableDelay = 10;
     WDF_OBJECT_ATTRIBUTES_INIT(&tAttrs);
     tAttrs.ParentObject = device;
     tAttrs.ExecutionLevel = WdfExecutionLevelDispatch;
     st = WdfTimerCreate(&tCfg, &tAttrs, &ctx->RxPollTimer);
+    if (!NT_SUCCESS(st)) return st;
+
+    WDF_TIMER_CONFIG_INIT(&tCfg, EvtRxPollTimer);
+    tCfg.AutomaticSerialization = FALSE;
+    tCfg.TolerableDelay = 100;
+    WDF_OBJECT_ATTRIBUTES_INIT(&tAttrs);
+    tAttrs.ParentObject = device;
+    tAttrs.ExecutionLevel = WdfExecutionLevelDispatch;
+    st = WdfTimerCreate(&tCfg, &tAttrs, &ctx->RxIdleTimer);
     if (!NT_SUCCESS(st)) return st;
   }
 

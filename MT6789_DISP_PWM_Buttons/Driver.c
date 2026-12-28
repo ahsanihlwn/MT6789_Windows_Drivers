@@ -829,7 +829,8 @@ VOID MtkDispButtonPoll(WDFTIMER Timer) {
       if (c->PollIdleTimer) (VOID)WdfTimerStop(c->PollIdleTimer, FALSE);
       WdfTimerStart(c->PollTimer, WDF_REL_TIMEOUT_IN_MS(MTK_DISP_BUTTON_POLL_MS));
     } else {
-      BOOLEAN dispOff = (c->Pwm.PowerState == MTK_DISP_POWER_OFF || c->ConsoleDisplayState == 0U);
+      BOOLEAN dispOff = (c->Pwm.PowerState == MTK_DISP_POWER_OFF ||
+                         c->ConsoleDisplayState == 0U);
       ULONG nextMs = dispOff ? MTK_DISP_BUTTON_POLL_IDLE_OFF_MS : MTK_DISP_BUTTON_POLL_IDLE_ON_MS;
       (VOID)WdfTimerStop(c->PollTimer, FALSE);
       if (c->PollIdleTimer) {
@@ -1205,7 +1206,7 @@ NTSTATUS MtkDispDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
   attrs.ExecutionLevel = WdfExecutionLevelPassive;
   WDF_TIMER_CONFIG_INIT(&timerCfg, MtkDispButtonPoll);
   timerCfg.AutomaticSerialization = FALSE;
-  timerCfg.TolerableDelay = 30;
+  timerCfg.TolerableDelay = 50;
   st = WdfTimerCreate(&timerCfg, &attrs, &c->PollIdleTimer);
   if (!NT_SUCCESS(st)) return st;
 
@@ -1325,26 +1326,32 @@ NTSTATUS MtkDispD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE PreviousState) 
   }
 
   MtkHidButtonsInit(&c->Keys);
-  Mt6366PmicKeyClientInit(&c->PmicClient, WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Device)));
+  if (!c->PmicClient.Connected) {
+    Mt6366PmicKeyClientInit(&c->PmicClient, WdfDriverWdmGetDriverObject(WdfDeviceGetDriver(Device)));
+  }
 
-  st = MtkDispVhfStart(&c->Vhf, WdfDeviceWdmGetDeviceObject(Device));
-  if (!NT_SUCCESS(st)) {
-    return st;
+  if (!c->Vhf.Started) {
+    st = MtkDispVhfStart(&c->Vhf, WdfDeviceWdmGetDeviceObject(Device));
+    if (!NT_SUCCESS(st)) {
+      return st;
+    }
   }
 
   WdfWaitLockAcquire(c->StateLock, NULL);
   c->Running = TRUE;
   WdfWaitLockRelease(c->StateLock);
 
-  /* Register for Windows kernel Console Display State notifications (OFF/ON/DIM). */
-  st = PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Device),
-                                      &gConsoleDisplayStateGuid,
-                                      MtkDispPowerSettingCallback,
-                                      c,
-                                      &c->ConsoleCallbackHandle);
-  if (!NT_SUCCESS(st)) {
-    /* Non-fatal: Mali protocol & CLI & buttons still operate cleanly! */
-    c->ConsoleCallbackHandle = NULL;
+  /* Register for Windows kernel Console Display State notifications. */
+  if (c->ConsoleCallbackHandle == NULL) {
+    st = PoRegisterPowerSettingCallback(WdfDeviceWdmGetDeviceObject(Device),
+                                        &gConsoleDisplayStateGuid,
+                                        MtkDispPowerSettingCallback,
+                                        c,
+                                        &c->ConsoleCallbackHandle);
+    if (!NT_SUCCESS(st)) {
+      /* Non-fatal: Mali protocol & CLI & buttons still operate cleanly! */
+      c->ConsoleCallbackHandle = NULL;
+    }
   }
 
   WdfTimerStart(c->PollTimer, WDF_REL_TIMEOUT_IN_MS(MTK_DISP_BUTTON_POLL_MS));
@@ -1381,10 +1388,13 @@ NTSTATUS MtkDispD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState) {
     WdfWorkItemFlush(c->PowerBtnWorkItem);
   }
 
-  UnregisterAllGpuClients(c);
-
-  MtkDispVhfClose(&c->Vhf);
-  Mt6366PmicKeyClientClose(&c->PmicClient);
+  /* Only sever Mali GPU callbacks, VHF buttons & PMIC client on final D3 teardown.
+   * Transient S0ix D3 transitions must preserve the GPU/VHF contract for wake! */
+  if (TargetState == WdfPowerDeviceD3Final) {
+    UnregisterAllGpuClients(c);
+    MtkDispVhfClose(&c->Vhf);
+    Mt6366PmicKeyClientClose(&c->PmicClient);
+  }
 
   /* A temporary low-power transition must keep the current PWM state.
    * Lighting the firmware scanout here can reveal it during display wake.
