@@ -4,7 +4,7 @@ Signature   = "$WINDOWS NT$"
 Class       = SCSIAdapter
 ClassGuid   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider    = %Provider%
-DriverVer   = 12/20/2026,0.0.0.61
+DriverVer   = 12/29/2026,0.0.0.62
 CatalogFile = MtkUfshciDisk.cat
 PnpLockdown = 1
 
@@ -39,6 +39,11 @@ StartType      = 0
 ErrorControl   = 3
 LoadOrderGroup = "SCSI Miniport"
 ServiceBinary  = %12%\MtkUfshciDisk.sys
+AddReg         = StorportReg
+
+[StorportReg]
+; BusTypeUfs (0x13 = 19) per Microsoft inbox storufs.inf & ntddstor.h
+HKR, "Parameters", "BusType", 0x00010001, 0x00000013
 
 [Strings]
 Provider = "RennsProject"

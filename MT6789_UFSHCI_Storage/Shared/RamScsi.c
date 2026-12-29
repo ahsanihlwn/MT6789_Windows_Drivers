@@ -68,12 +68,16 @@ MTK_UFSHCI_RAM_RESULT MtkUfshciRamScsi(const MTK_UFSHCI_RAM_MEDIUM *M,const MTK_
     if (Cl<6 || (C[1]&~1)) return Bad(5,0x24);
     if (C[1]&1) {
       Page=C[2];P[0]=0;P[1]=Page;
-      if (Page==0) {P[3]=3;P[4]=0;P[5]=0x80;P[6]=0x83;Size=7;}
+      if (Page==0) {P[3]=4;P[4]=0;P[5]=0x80;P[6]=0x83;P[7]=0xb1;Size=8;}
       else if (Page==0x80) {
         P[3]=16;Copy(P+4,(const MTK_U8 *)MTK_UFSHCI_SERIAL,16);Size=20;
       } else if (Page==0x83) {
         P[3]=28;P[4]=2;P[5]=0;P[7]=24;
         Copy(P+8,(const MTK_U8 *)MTK_UFSHCI_IDENTIFIER,24);Size=32;
+      } else if (Page==0xb1) {
+        /* SBC-3 VPD Page 0xB1: Block Device Characteristics (64 bytes).
+         * Medium Rotation Rate = 0x0001 -> non-rotating solid-state medium (SSD). */
+        P[3]=0x3c;P[4]=0x00;P[5]=0x01;Size=64;
       } else return Bad(5,0x24);
     } else {
       if (C[2]) return Bad(5,0x24);
@@ -82,7 +86,7 @@ MTK_UFSHCI_RAM_RESULT MtkUfshciRamScsi(const MTK_UFSHCI_RAM_MEDIUM *M,const MTK_
       Copy(P+16,(const MTK_U8 *)MTK_UFSHCI_PRODUCT,16);
       Copy(P+32,(const MTK_U8 *)MTK_UFSHCI_REVISION,4);Size=36;
     }
-    return Reply(Data,Available,P,Size,C[4]);
+    return Reply(Data,Available,P,Size,B16(C+3));
   case 0x1a: case 0x5a: /* MODE SENSE(6/10), write-protected, no cache */
     if (Cl<(C[0]==0x1a?6U:10U) || C[3]) return Bad(5,0x24);
     Page=C[2]&0x3f;
