@@ -2,6 +2,18 @@
 
 All notable changes to the **MT6789_Windows_Drivers** common MediaTek MT6789 Windows 11 ARM64 driver collection are documented in this file.
 
+## [2026-12-30] - MediaTek MT6789 Hardware Video Codec (`MT6789_Vcodec` `0.1.0.6` + H.264 Media Foundation MFT)
+
+Live-verified on physical MediaTek MT6789 (`itel VistaTab 30 Pro`, Windows 11 ARM64 Build 26100) paired with `MT6789_ACPI/MT6789_Vcodec` (`ACPI\SANI0010`, GICv3 GSIV `490` VDEC & `374` VENC, direct MMIO with zero GCE/VCP dependency):
+
+### Added
+- **`MT6789_Vcodec` (`MtkVcodec.inf` `0.1.0.6` — KMDF 1.33 + `VcodecCore` + `H264Core` + `MtkVcodecMft.dll` + `mtkvcodecstat`):**
+  - **Kernel Driver (`Driver.c`, `VcodecCore/`):** 4 disjoint MMIO banks (`VDEC` `0x16000000`, `VENC_GCON` `0x17000000`, `SMI_LARB7` `0x17010000`, `VENC_SYS` `0x17020000`), SMI `LARB4` (`0xFFF`) / `LARB7` (`0x1FF`) physical DMA bypass, handle-scoped `<4 GiB` contiguous **`MmCached`** DMA slots with explicit ARM64 EL1 `dc cvac` / `dc civac` + `dsb sy` cache maintenance, S0 idle 3 s auto-clock-gating (`ActiveClocks: 0x00`), and `D0Exit -> D0Entry` recovery.
+  - **Zero-CRT ARM64 Media Foundation Transform (`Mft/MtkVcodecMft.c`, `H264Core/`):**
+    - `CLSID_MtkH264DecMft`: H.264 8-bit 4:2:0 Baseline/Main/High Profile (CAVLC & CABAC), full I/P/B-frame decode (L0 + L1 + colocated MV), multi-ref DPB with POC Type 0 wrap, `ref_pic_list_modification`, MMCO, VUI reorder, `COMMAND_DRAIN`, AVCC & Annex-B auto-detection, `IMF2DBuffer`, `IMFAttributes`, and 128-bit NEON SIMD MT21→NV12 detiling.
+    - `CLSID_MtkH264EncMft`: Hardware fixed-QP H.264 Baseline IDR + P-frame encoding (`VENC` `0x58000000 / 0x626E5FAF / 0x102F8000`, 32-row aligned RecY/RecUv buffers).
+  - **Live Silicon Proof:** `100.0000% MAE=0.0000` bit-exact 720p Baseline (`138 FPS`) & 1080p High CABAC (`50 FPS`), `99.90–100.00%` 1080p B-frames (`68 FPS`), real 1080p30 `.mp4` 150-frame `IMFSourceReader` offload (`64–82 FPS`, `875–1,390 ms` CPU vs `16,218–16,937 ms` software = **`12.1×–18.8×` lower CPU**), `HW_VENC -> HW_VDEC` 720p 5/5 loopback (`47–71 FPS`), and 728-frame stress + Display OFF/ON & `D0Exit->D0Entry` recovery with zero faults.
+
 ## [2026-12-28] - Modern Standby (S0ix) Driver Hardening & Power Management
 
 Live-verified on the itel VistaTab 30 Pro (`P13001L` / MT6789) running Windows 11 ARM64 (Build 26100) across `>5 min` Modern Standby (`S0ix`) sleep/wake cycles (`Event 506 <-> 507`) and physical power-button wake with `16/16` critical PnP devices `OK`.

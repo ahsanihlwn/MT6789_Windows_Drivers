@@ -1,0 +1,57 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; Windows 11 ARM64 KMDF 1.33 INF for MediaTek MT6789 Hardware Video Codec (VDEC + VENC)
+; Hardware ID: ACPI\SANI0010 (\_SB.VCD0)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = MtkVcodec.cat
+DriverVer   = 12/30/2026,0.1.0.6
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+MtkVcodec.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64.10.0...22000
+
+[Standard.NTARM64.10.0...22000]
+%MtkVcodec.DeviceDesc% = MtkVcodec_Device.NTARM64, ACPI\SANI0010
+
+[MtkVcodec_Device.NTARM64]
+CopyFiles = Drivers_Dir
+
+[Drivers_Dir]
+MtkVcodec.sys
+
+[MtkVcodec_Device.NTARM64.Services]
+AddService = MtkVcodec,%SPSVCINST_ASSOCSERVICE%, MtkVcodec_Service_Inst
+
+[MtkVcodec_Service_Inst]
+DisplayName    = %MtkVcodec.SVCDESC%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\MtkVcodec.sys
+
+[MtkVcodec_Device.NTARM64.Wdf]
+KmdfService = MtkVcodec, MtkVcodec_wdfsect
+
+[MtkVcodec_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ProviderName           = "SAN I P13001L"
+ManufacturerName       = "MediaTek (SAN I Port)"
+DiskName               = "MT6789 Hardware Video Codec Driver Disk"
+MtkVcodec.DeviceDesc   = "MediaTek MT6789 Hardware Video Codec (VDEC + VENC)"
+MtkVcodec.SVCDESC      = "MediaTek MT6789 Hardware Video Codec Service"
