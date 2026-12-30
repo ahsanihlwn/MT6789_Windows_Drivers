@@ -1,8 +1,8 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Installs MediaTek MT6789 Hardware Video Codec (MtkVcodec.sys 0.1.0.6 + MtkVcodecMft.dll)
-  for itel VistaTab 30 Pro (P13001L, ACPI\SANI0010, Windows 11 ARM64).
+  Installs MediaTek MT6789 Hardware Video Codec (MtkVcodec.sys 0.1.0.7 + MtkVcodecMft.dll)
+  for MediaTek MT6789 (ACPI\SANI0010, Windows 11 ARM64).
 #>
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path

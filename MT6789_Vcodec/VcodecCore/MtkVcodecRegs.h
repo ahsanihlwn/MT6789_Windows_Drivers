@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * MT6789 Hardware Video Codec (VDEC + VENC) Silicon Register Contract.
  *
- * 100% derived from stock P13001L binaries:
- *   - P13001L/vendor_boot/dtb/0.dts (/soc/vdec@16000000, /soc/venc@17000000)
+ * 100% derived from stock MT6789 binaries:
+ *   - stock MT6789 vendor_boot DTB (/soc/vdec@16000000, /soc/venc@17000000)
  *   - clk-common.ko + clk-mt6789-vcodec.ko + clk-mt6789.ko
  *   - mtk-scpsys-mt6789.ko
  *   - mtk-vcodec-common.ko (mtk_vcodec_dec_irq_handler, mtk_vcodec_enc_irq_handler, clean_irq_status)

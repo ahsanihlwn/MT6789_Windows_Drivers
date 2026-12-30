@@ -2,6 +2,17 @@
 
 All notable changes to the **MT6789_Windows_Drivers** common MediaTek MT6789 Windows 11 ARM64 driver collection are documented in this file.
 
+## [2026-12-30] - Warm-Reboot Shutdown Deadlock Fix & Plain-MT6789 Packaging Cleanup
+
+- **`MT6789_MUSB20_Host` (`Driver.c`, `MtkMusb20Host.inf`, `0.1.0.22`):**
+  - Replaced unbounded synchronous `IoBuildDeviceIoControlRequest` + `KeWaitForSingleObject(..., NULL)` cross-driver IOCTLs to the PMIC/Battery power-managed queue (`CallBatteryOtgIoctl`, `CallAudioAw35615Xfer`, `CallBtUsbDrvbus`) with cancel-safe `IoAllocateIrp` + `ExAllocatePool2` + completion routine (`150–750 ms` bounded timeout + `IoCancelIrp`).
+  - Stopped periodic Type-C polling timers before acquiring `HwLock` in `EvtDeviceD0Exit`, and skipped redundant OTG-disable IOCTLs during `D3Final` when host OTG was already idle.
+- **`MT6789_DISP_PWM_Buttons` (`Driver.c`, `PmicKeyClient.c`, `MtkDispPwm.inf`, `0.1.0.13`):**
+  - Replaced unbounded synchronous PMIC key poll IOCTL (`IOCTL_MTK_BAT_READ_PMIC_KEYS`) with cancel-safe `IoAllocateIrp` + `150 ms` bounded timeout and non-blocking `WdfTimerStop(..., FALSE)` before acquiring `PollLock` in `MtkDispD0Exit`.
+  - **Live verification (paired with `MT6366_AW87391_Audio 0.1.0.13`):** Eliminated the `328 s` (`5.5 min`) `PowerSystemShutdown` `WatchdogSleepTimeout` hang across warm restarts and Windows Update reboots — warm reboot gap dropped from `327.7 s` to **`20.4–22.2 s`** (`2/2` back-to-back unattended cycles, `0` Event 41/6008).
+- **`MT6789_Vcodec` (`MtkVcodec.inf`, `0.1.0.7`):**
+  - Standardized INF `ProviderName` / `ManufacturerName` to `"RennsProject"` and cleaned generic MT6789 documentation/headers.
+
 ## [2026-12-30] - UFS Storage SSD & BusType Reporting (`MtkUfshciDisk` `0.0.0.62`)
 
 - **`MT6789_UFSHCI_Storage` (`Shared/RamScsi.c`, `Child/MtkUfshciDisk.inf`, `0.0.0.62`):**
@@ -12,7 +23,7 @@ All notable changes to the **MT6789_Windows_Drivers** common MediaTek MT6789 Win
 
 ## [2026-12-30] - MediaTek MT6789 Hardware Video Codec (`MT6789_Vcodec` `0.1.0.6` + H.264 Media Foundation MFT)
 
-Live-verified on physical MediaTek MT6789 (`itel VistaTab 30 Pro`, Windows 11 ARM64 Build 26100) paired with `MT6789_ACPI/MT6789_Vcodec` (`ACPI\SANI0010`, GICv3 GSIV `490` VDEC & `374` VENC, direct MMIO with zero GCE/VCP dependency):
+Live-verified on physical MediaTek MT6789 hardware (Windows 11 ARM64 Build 26100) paired with `MT6789_ACPI/MT6789_Vcodec` (`ACPI\SANI0010`, GICv3 GSIV `490` VDEC & `374` VENC, direct MMIO with zero GCE/VCP dependency):
 
 ### Added
 - **`MT6789_Vcodec` (`MtkVcodec.inf` `0.1.0.6` — KMDF 1.33 + `VcodecCore` + `H264Core` + `MtkVcodecMft.dll` + `mtkvcodecstat`):**
@@ -24,7 +35,7 @@ Live-verified on physical MediaTek MT6789 (`itel VistaTab 30 Pro`, Windows 11 AR
 
 ## [2026-12-28] - Modern Standby (S0ix) Driver Hardening & Power Management
 
-Live-verified on the itel VistaTab 30 Pro (`P13001L` / MT6789) running Windows 11 ARM64 (Build 26100) across `>5 min` Modern Standby (`S0ix`) sleep/wake cycles (`Event 506 <-> 507`) and physical power-button wake with `16/16` critical PnP devices `OK`.
+Live-verified on physical MediaTek MT6789 hardware running Windows 11 ARM64 (Build 26100) across `>5 min` Modern Standby (`S0ix`) sleep/wake cycles (`Event 506 <-> 507`) and physical power-button wake with `16/16` critical PnP devices `OK`.
 
 ### Updated Drivers
 - **`MT6789_MUSB20_Host` (`0.1.0.21`):** Modern Standby S0ix `D0Entry`/`D0Exit` hardening, safe idle power state handling, and clean USB resume.

@@ -1,8 +1,8 @@
 # MediaTek MT6789 Hardware Video Codec (VDEC + VENC) — Ready-to-Use Package
 
-Target: **itel VistaTab 30 Pro (P13001L / MT6789)** — Windows 11 ARM64 (Build 26100)  
-UEFI Firmware Requirement: **SAN_UEFI rev 058+** (`ACPI\SANI0010` / `\_SB.VCD0` via `P13001LVcodecAcpiDxe`)  
-Driver Version: **`MtkVcodec.sys 0.1.0.6`** (`MmCached` + ARM64 `DC CVAC`/`DC CIVAC` DMA)  
+Target: **MediaTek MT6789 (Helio G99)** — Windows 11 ARM64 (Build 26100)  
+UEFI Firmware Requirement: **SAN_UEFI rev 058+** (`ACPI\SANI0010` / `\_SB.VCD0` via `VcodecAcpiDxe`)  
+Driver Version: **`MtkVcodec.sys 0.1.0.7`** (`MmCached` + ARM64 `DC CVAC`/`DC CIVAC` DMA)  
 Media Foundation Transform: **`MtkVcodecMft.dll`** (Zero-CRT native ARM64, `CLSID_MtkH264DecMft` + `CLSID_MtkH264EncMft`)
 
 ## Isi Paket
@@ -10,11 +10,11 @@ Media Foundation Transform: **`MtkVcodecMft.dll`** (Zero-CRT native ARM64, `CLSI
 - `mft\MtkVcodecMft.dll` — Media Foundation H.264 HW Decoder & Encoder MFT (test-signed, zero-CRT)
 - `tools\mtkvcodecstat.exe` — CLI pengecekan status VDEC/VENC, clock gate, SMI bypass, dan IRQ counter
 - `tools\mtkvcodec_prod_test.exe` — Suite verifikasi VDEC (720p/1080p I/P/B, real MP4) & VENC loopback
-- `efi\P13001LVcodecAcpiDxe.efi`, `Vcodec.aml`, `Vcodec.dsl` — Referensi ACPI SSDT & DXE driver untuk firmware SAN_UEFI
+- `efi\VcodecAcpiDxe.efi`, `Vcodec.aml`, `Vcodec.dsl` — Referensi ACPI SSDT & DXE driver untuk firmware SAN_UEFI
 - `install_vcodec.ps1` / `uninstall_vcodec.ps1` — Skrip instalasi & pencopotan otomatis (Run as Administrator)
 
 ## Cara Instalasi
-Pastikan Windows Test Signing aktif (`bcdedit /set testsigning on`) dan sertifikat test P13001L sudah terpasang di Trusted Root / Trusted Publishers, lalu jalankan di PowerShell Administrator:
+Pastikan Windows Test Signing aktif (`bcdedit /set testsigning on`) dan sertifikat test signing lokal sudah terpasang di Trusted Root / Trusted Publishers, lalu jalankan di PowerShell Administrator:
 ```powershell
 .\install_vcodec.ps1
 ```

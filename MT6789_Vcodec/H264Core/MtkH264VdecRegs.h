@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * MT6789 H.264 VDEC & VENC Hardware Register Map.
- * 100% derived from Thumb-2 disassembly of P13001L/vendor_a/lib/mt6789/libvcodecdrv_v3a.so:
+ * 100% derived from Thumb-2 disassembly of stock MT6789 vendor/lib/mt6789/libvcodecdrv_v3a.so:
  *   - H264_HAL_SetSPSAVLD (0x8477c), H264_HAL_SetPPSAVLD (0x84990),
  *     H264_HAL_SetSHDRAVLD1 (0x84af8), H264_HAL_SetPOC (0x846ec),
  *     H264_HAL_InitH264BarrelShifter (0x85be0), bVDecWaitVldFetchOk (0x85b50),

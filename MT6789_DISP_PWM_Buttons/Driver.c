@@ -1366,6 +1366,15 @@ NTSTATUS MtkDispD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState) {
     c->ConsoleCallbackHandle = NULL;
   }
 
+  /* Stop timers non-blocking first so no new poll callback queues while draining PollLock. */
+  if (c->RampTimer != NULL) {
+    (VOID)WdfTimerStop(c->RampTimer, FALSE);
+  }
+  (VOID)WdfTimerStop(c->PollTimer, FALSE);
+  if (c->PollIdleTimer != NULL) {
+    (VOID)WdfTimerStop(c->PollIdleTimer, FALSE);
+  }
+
   WdfWaitLockAcquire(c->PollLock, NULL);
   WdfWaitLockAcquire(c->StateLock, NULL);
   c->Running = FALSE;

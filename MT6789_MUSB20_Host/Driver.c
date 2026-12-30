@@ -280,17 +280,119 @@ static void WinUsbDelayUs(void *ctx, uint32_t us) {
   }
 }
 
+/* ==================== Cancel-Safe Bounded Kernel IOCTL Helper ==================== */
+
+#define MTK_MUSB20_IOCTL_TIMEOUT_ACTIVE_MS    750UL
+#define MTK_MUSB20_IOCTL_TIMEOUT_SHUTDOWN_MS  200UL
+
+static NTSTATUS NTAPI MtkMusb20BoundedIoctlComplete(
+  PDEVICE_OBJECT DeviceObject,
+  PIRP Irp,
+  PVOID Context)
+{
+  UNREFERENCED_PARAMETER(DeviceObject);
+  UNREFERENCED_PARAMETER(Irp);
+  KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+  return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static NTSTATUS SendBoundedBufferedIoctl(
+  PDEVICE_OBJECT DevObj,
+  PFILE_OBJECT FileObj,
+  ULONG IoctlCode,
+  BOOLEAN InternalIoctl,
+  const void *InBuf,
+  ULONG InLen,
+  void *OutBuf,
+  ULONG OutLen,
+  ULONG TimeoutMs)
+{
+  PIRP irp;
+  PIO_STACK_LOCATION sp;
+  KEVENT ev;
+  PVOID sysBuf = NULL;
+  ULONG bufLen = (InLen > OutLen) ? InLen : OutLen;
+  LARGE_INTEGER timeout;
+  NTSTATUS st;
+
+  if (!DevObj || DevObj->StackSize <= 0 || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+    return STATUS_INVALID_DEVICE_STATE;
+  }
+
+  irp = IoAllocateIrp(DevObj->StackSize, FALSE);
+  if (!irp) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  }
+
+  if (bufLen > 0UL) {
+    sysBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, bufLen, MTK_MUSB20_POOL_TAG);
+    if (!sysBuf) {
+      IoFreeIrp(irp);
+      return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (InBuf && InLen > 0UL) {
+      RtlCopyMemory(sysBuf, InBuf, InLen);
+    }
+  }
+
+  KeInitializeEvent(&ev, NotificationEvent, FALSE);
+
+  irp->AssociatedIrp.SystemBuffer = sysBuf;
+  irp->RequestorMode = KernelMode;
+  irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+  irp->IoStatus.Information = 0;
+
+  sp = IoGetNextIrpStackLocation(irp);
+  sp->MajorFunction = InternalIoctl ? IRP_MJ_INTERNAL_DEVICE_CONTROL : IRP_MJ_DEVICE_CONTROL;
+  sp->MinorFunction = 0;
+  sp->FileObject = FileObj;
+  sp->Parameters.DeviceIoControl.IoControlCode = IoctlCode;
+  sp->Parameters.DeviceIoControl.InputBufferLength = InLen;
+  sp->Parameters.DeviceIoControl.OutputBufferLength = OutLen;
+  sp->Parameters.DeviceIoControl.Type3InputBuffer = NULL;
+
+  IoSetCompletionRoutine(irp, MtkMusb20BoundedIoctlComplete, &ev, TRUE, TRUE, TRUE);
+
+  st = IoCallDriver(DevObj, irp);
+  if (st == STATUS_PENDING) {
+    timeout.QuadPart = -(LONGLONG)TimeoutMs * 10000LL;
+    st = KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, &timeout);
+    if (st == STATUS_TIMEOUT) {
+      /* Target driver (e.g. Mtk6366Battery0 in D3Final) pended the IRP in a stopped
+       * power-managed KMDF queue. Cancel and wait for completion before freeing. */
+      (VOID)IoCancelIrp(irp);
+      (VOID)KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
+      st = NT_SUCCESS(irp->IoStatus.Status) ? irp->IoStatus.Status : STATUS_IO_TIMEOUT;
+    } else {
+      st = irp->IoStatus.Status;
+    }
+  } else {
+    st = irp->IoStatus.Status;
+  }
+
+  if (NT_SUCCESS(st) && OutBuf && OutLen > 0UL && sysBuf) {
+    ULONG copyLen = (irp->IoStatus.Information > 0 && irp->IoStatus.Information < OutLen)
+                      ? (ULONG)irp->IoStatus.Information
+                      : OutLen;
+    RtlCopyMemory(OutBuf, sysBuf, copyLen);
+  }
+
+  IoFreeIrp(irp);
+  if (sysBuf) {
+    ExFreePoolWithTag(sysBuf, MTK_MUSB20_POOL_TAG);
+  }
+  return st;
+}
+
 /* ==================== Safe Kernel Bridge to Mtk6366Sc89890hBat.sys ==================== */
 
-static NTSTATUS CallBatteryOtgIoctl(uint32_t op, MTK_BAT_USB_OTG_RESP *outResp) {
+static NTSTATUS CallBatteryOtgIoctl(PMTK_MUSB20_CTRL_CTX c, uint32_t op, MTK_BAT_USB_OTG_RESP *outResp) {
   UNICODE_STRING devName;
   PFILE_OBJECT fileObj = NULL;
   PDEVICE_OBJECT devObj = NULL;
   MTK_BAT_USB_OTG_REQ req;
   MTK_BAT_USB_OTG_RESP resp;
-  KEVENT evt;
-  IO_STATUS_BLOCK iosb;
-  PIRP irp;
+  ULONG timeoutMs = (c && c->Running == 0u) ? MTK_MUSB20_IOCTL_TIMEOUT_SHUTDOWN_MS : MTK_MUSB20_IOCTL_TIMEOUT_ACTIVE_MS;
   NTSTATUS st;
 
   if (outResp) RtlZeroMemory(outResp, sizeof(*outResp));
@@ -307,23 +409,9 @@ static NTSTATUS CallBatteryOtgIoctl(uint32_t op, MTK_BAT_USB_OTG_RESP *outResp) 
   RtlZeroMemory(&req, sizeof(req));
   RtlZeroMemory(&resp, sizeof(resp));
   req.Op = op;
-  KeInitializeEvent(&evt, NotificationEvent, FALSE);
-  RtlZeroMemory(&iosb, sizeof(iosb));
 
-  irp = IoBuildDeviceIoControlRequest(IOCTL_MTK_BAT_USB_OTG_CTRL, devObj,
-                                      &req, sizeof(req),
-                                      &resp, sizeof(resp),
-                                      FALSE, &evt, &iosb);
-  if (!irp) {
-    ObDereferenceObject(fileObj);
-    return STATUS_INSUFFICIENT_RESOURCES;
-  }
-
-  st = IoCallDriver(devObj, irp);
-  if (st == STATUS_PENDING) {
-    KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
-    st = iosb.Status;
-  }
+  st = SendBoundedBufferedIoctl(devObj, fileObj, IOCTL_MTK_BAT_USB_OTG_CTRL, FALSE,
+                                &req, sizeof(req), &resp, sizeof(resp), timeoutMs);
   ObDereferenceObject(fileObj);
 
   if (NT_SUCCESS(st) && outResp) {
@@ -345,15 +433,13 @@ static void SyncBatteryTelemetryLocked(PMTK_MUSB20_CTRL_CTX c, const MTK_BAT_USB
 
 /* ==================== Safe Kernel Bridge to Mtk6366Aw87391Audio.sys (AW35615 I2C6 0x22) ==================== */
 
-static NTSTATUS CallAudioAw35615Xfer(const MTK_AUD_AW35615_REQ *req, MTK_AUD_AW35615_RESP *outResp) {
+static NTSTATUS CallAudioAw35615Xfer(PMTK_MUSB20_CTRL_CTX c, const MTK_AUD_AW35615_REQ *req, MTK_AUD_AW35615_RESP *outResp) {
   UNICODE_STRING devName;
   PFILE_OBJECT fileObj = NULL;
   PDEVICE_OBJECT devObj = NULL;
   MTK_AUD_AW35615_REQ localReq;
   MTK_AUD_AW35615_RESP resp;
-  KEVENT evt;
-  IO_STATUS_BLOCK iosb;
-  PIRP irp;
+  ULONG timeoutMs = (c && c->Running == 0u) ? MTK_MUSB20_IOCTL_TIMEOUT_SHUTDOWN_MS : MTK_MUSB20_IOCTL_TIMEOUT_ACTIVE_MS;
   NTSTATUS st;
 
   if (outResp) RtlZeroMemory(outResp, sizeof(*outResp));
@@ -369,23 +455,9 @@ static NTSTATUS CallAudioAw35615Xfer(const MTK_AUD_AW35615_REQ *req, MTK_AUD_AW3
 
   localReq = *req;
   RtlZeroMemory(&resp, sizeof(resp));
-  KeInitializeEvent(&evt, NotificationEvent, FALSE);
-  RtlZeroMemory(&iosb, sizeof(iosb));
 
-  irp = IoBuildDeviceIoControlRequest(IOCTL_MTK_AUD_I2C6_AW35615_XFER, devObj,
-                                      &localReq, sizeof(localReq),
-                                      &resp, sizeof(resp),
-                                      FALSE, &evt, &iosb);
-  if (!irp) {
-    ObDereferenceObject(fileObj);
-    return STATUS_INSUFFICIENT_RESOURCES;
-  }
-
-  st = IoCallDriver(devObj, irp);
-  if (st == STATUS_PENDING) {
-    KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
-    st = iosb.Status;
-  }
+  st = SendBoundedBufferedIoctl(devObj, fileObj, IOCTL_MTK_AUD_I2C6_AW35615_XFER, FALSE,
+                                &localReq, sizeof(localReq), &resp, sizeof(resp), timeoutMs);
   ObDereferenceObject(fileObj);
 
   if (NT_SUCCESS(st) && outResp) {
@@ -404,7 +476,7 @@ static int Aw35615ProxyReadReg(void *ctx, uint8_t reg, uint8_t *val) {
   req.IsWrite = 0u;
   req.Reg     = reg;
   req.Len     = 1u;
-  st = CallAudioAw35615Xfer(&req, &resp);
+  st = CallAudioAw35615Xfer(c, &req, &resp);
   if (NT_SUCCESS(st) && resp.StatusOk && resp.Len >= 1u) {
     *val = resp.Data[0];
     if (c) c->AudioProxyReady = 1u;
@@ -424,7 +496,7 @@ static int Aw35615ProxyWriteReg(void *ctx, uint8_t reg, uint8_t val) {
   req.Reg     = reg;
   req.Len     = 1u;
   req.Data[0] = val;
-  st = CallAudioAw35615Xfer(&req, &resp);
+  st = CallAudioAw35615Xfer(c, &req, &resp);
   if (NT_SUCCESS(st) && resp.StatusOk) {
     if (c) c->AudioProxyReady = 1u;
     return 1;
@@ -441,9 +513,7 @@ static NTSTATUS CallBtUsbDrvbus(PMTK_MUSB20_CTRL_CTX c, uint32_t op, MTK_BT6631_
   PDEVICE_OBJECT devObj = NULL;
   MTK_BT6631_USB_DRVBUS_REQ req;
   MTK_BT6631_USB_DRVBUS_RESP resp;
-  KEVENT evt;
-  IO_STATUS_BLOCK iosb;
-  PIRP irp;
+  ULONG timeoutMs = (c && c->Running == 0u) ? MTK_MUSB20_IOCTL_TIMEOUT_SHUTDOWN_MS : MTK_MUSB20_IOCTL_TIMEOUT_ACTIVE_MS;
   NTSTATUS st;
 
   if (outResp) RtlZeroMemory(outResp, sizeof(*outResp));
@@ -462,24 +532,10 @@ static NTSTATUS CallBtUsbDrvbus(PMTK_MUSB20_CTRL_CTX c, uint32_t op, MTK_BT6631_
 
   req.Op = op;
   RtlZeroMemory(&resp, sizeof(resp));
-  KeInitializeEvent(&evt, NotificationEvent, FALSE);
-  RtlZeroMemory(&iosb, sizeof(iosb));
 
   /* InternalDeviceIoControl = TRUE -> MtkBt6631CtlIoInternalDeviceControl (KernelMode-only) */
-  irp = IoBuildDeviceIoControlRequest(IOCTL_MTK_BT6631_USB_DRVBUS_CTRL, devObj,
-                                      &req, sizeof(req),
-                                      &resp, sizeof(resp),
-                                      TRUE, &evt, &iosb);
-  if (!irp) {
-    ObDereferenceObject(fileObj);
-    return STATUS_INSUFFICIENT_RESOURCES;
-  }
-
-  st = IoCallDriver(devObj, irp);
-  if (st == STATUS_PENDING) {
-    KeWaitForSingleObject(&evt, Executive, KernelMode, FALSE, NULL);
-    st = iosb.Status;
-  }
+  st = SendBoundedBufferedIoctl(devObj, fileObj, IOCTL_MTK_BT6631_USB_DRVBUS_CTRL, TRUE,
+                                &req, sizeof(req), &resp, sizeof(resp), timeoutMs);
   ObDereferenceObject(fileObj);
 
   if (NT_SUCCESS(st) && resp.Ok) {
@@ -632,7 +688,7 @@ static BOOLEAN HandleVbusErrorLocked(PMTK_MUSB20_CTRL_CTX c,
   if (c->VbusErrRetryCount < 3u) {
     c->VbusErrRetryCount++;
     WinUsbDelayUs(c, 50000u); /* 50 ms capacitive inrush settle */
-    bst = CallBatteryOtgIoctl(MTK_BAT_OTG_OP_STATUS, &batResp);
+    bst = CallBatteryOtgIoctl(c, MTK_BAT_OTG_OP_STATUS, &batResp);
     if (NT_SUCCESS(bst)) {
       SyncBatteryTelemetryLocked(c, &batResp);
       if (batResp.OtgActive) {
@@ -641,7 +697,7 @@ static BOOLEAN HandleVbusErrorLocked(PMTK_MUSB20_CTRL_CTX c,
         }
       } else if (batResp.StatusOk && batResp.DenyReason == MTK_BAT_OTG_ALLOW) {
         (void)CallBtUsbDrvbus(c, MTK_BT6631_DRVBUS_OP_HIGH, NULL);
-        bst = CallBatteryOtgIoctl(MTK_BAT_OTG_OP_ENABLE_5V, &batResp);
+        bst = CallBatteryOtgIoctl(c, MTK_BAT_OTG_OP_ENABLE_5V, &batResp);
         if (NT_SUCCESS(bst)) {
           SyncBatteryTelemetryLocked(c, &batResp);
           if (batResp.StatusOk && batResp.DenyReason == MTK_BAT_OTG_ALLOW) {
@@ -1091,7 +1147,7 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
     c->TypecManualPollDiv++;
     if (c->TypecManualPollDiv >= 4u) {
       c->TypecManualPollDiv = 0u;
-      if (NT_SUCCESS(CallBatteryOtgIoctl(MTK_BAT_OTG_OP_STATUS, &batResp))) {
+      if (NT_SUCCESS(CallBatteryOtgIoctl(c, MTK_BAT_OTG_OP_STATUS, &batResp))) {
         ULONG prevOtg5v = c->Otg5vActive;
         SyncBatteryTelemetryLocked(c, &batResp);
         if (prevOtg5v && !batResp.OtgActive && c->Core.host_active) {
@@ -1113,7 +1169,7 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
    * cuts 5V boost on OCP or Vbat droop! */
   {
     ULONG prevOtg5v = c->Otg5vActive;
-    if (NT_SUCCESS(CallBatteryOtgIoctl(MTK_BAT_OTG_OP_STATUS, &batResp))) {
+    if (NT_SUCCESS(CallBatteryOtgIoctl(c, MTK_BAT_OTG_OP_STATUS, &batResp))) {
       haveBat = TRUE;
       SyncBatteryTelemetryLocked(c, &batResp);
       if (!batResp.OtgActive && !prevOtg5v &&
@@ -1121,6 +1177,10 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
         extVbus = 1u;
       }
     }
+  }
+  if (!c->Running) {
+    WdfWaitLockRelease(c->HwLock);
+    return;
   }
 
   /* Step 1: Lazy AW35615 probe via Audio I2C6 proxy (handles PnP startup order gracefully) */
@@ -1204,7 +1264,7 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
           NTSTATUS enSt;
           /* Exact stock sc8989x_set_otg(1) order: assert GPIO 86 DRVBUS HIGH before REG03 OTG=1 */
           (void)CallBtUsbDrvbus(c, MTK_BT6631_DRVBUS_OP_HIGH, NULL);
-          enSt = CallBatteryOtgIoctl(MTK_BAT_OTG_OP_ENABLE_5V, &enResp);
+          enSt = CallBatteryOtgIoctl(c, MTK_BAT_OTG_OP_ENABLE_5V, &enResp);
           if (NT_SUCCESS(enSt)) {
             SyncBatteryTelemetryLocked(c, &enResp);
           }
@@ -1272,7 +1332,7 @@ static VOID NTAPI EvtTypecWorkItem(WDFWORKITEM WorkItem) {
       c->VbusErrRetryCount++;
       c->SourceStableTicks = 0u;
       (void)CallBtUsbDrvbus(c, MTK_BT6631_DRVBUS_OP_HIGH, NULL);
-      if (NT_SUCCESS(CallBatteryOtgIoctl(MTK_BAT_OTG_OP_ENABLE_5V, &reResp))) {
+      if (NT_SUCCESS(CallBatteryOtgIoctl(c, MTK_BAT_OTG_OP_ENABLE_5V, &reResp))) {
         SyncBatteryTelemetryLocked(c, &reResp);
         if (reResp.StatusOk && reResp.DenyReason == MTK_BAT_OTG_ALLOW) {
           WinUsbDelayUs(c, 35000u);
@@ -2538,10 +2598,16 @@ static void SafeHostDisableLocked(PMTK_MUSB20_CTRL_CTX c,
   }
   DrainAllPendingIntUrbsLocked(c, comps, compCount, maxComp);
   /* Exact stock sc8989x_set_otg(0) order: lower GPIO 86 DRVBUS LOW before REG03 OTG=0.
-   * Always issue DISABLE_5V unconditionally so SC89890H boost + OtgLeaseActive stay synced. */
-  (void)CallBtUsbDrvbus(c, MTK_BT6631_DRVBUS_OP_LOW, NULL);
-  if (NT_SUCCESS(CallBatteryOtgIoctl(MTK_BAT_OTG_OP_DISABLE_5V, &r))) {
-    SyncBatteryTelemetryLocked(c, &r);
+   * During shutdown/teardown (Running == 0) skip cross-driver Battery/BT IOCTLs if
+   * OTG 5V and Host were already idle — Mtk6366Sc89890hBat's own D0Exit independently
+   * cuts SC89890H boost, and its power-managed queue may already be stopped in D3Final. */
+  if (c->Running != 0u || c->Otg5vActive != 0u || c->Core.host_active != 0u || c->ManualHostMode != 0u) {
+    (void)CallBtUsbDrvbus(c, MTK_BT6631_DRVBUS_OP_LOW, NULL);
+    if (NT_SUCCESS(CallBatteryOtgIoctl(c, MTK_BAT_OTG_OP_DISABLE_5V, &r))) {
+      SyncBatteryTelemetryLocked(c, &r);
+    } else {
+      c->Otg5vActive = 0u;
+    }
   } else {
     c->Otg5vActive = 0u;
   }
@@ -2573,7 +2639,7 @@ static VOID NTAPI EvtControlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
     MTK_BAT_USB_OTG_RESP batResp;
     st = WdfRequestRetrieveOutputBuffer(Request, sizeof(MTK_MUSB20_STATUS), &outBuf, &outLen);
     if (NT_SUCCESS(st)) {
-      if (NT_SUCCESS(CallBatteryOtgIoctl(MTK_BAT_OTG_OP_STATUS, &batResp))) {
+      if (NT_SUCCESS(CallBatteryOtgIoctl(c, MTK_BAT_OTG_OP_STATUS, &batResp))) {
         SyncBatteryTelemetryLocked(c, &batResp);
       }
       (void)CallBtUsbDrvbus(c, MTK_BT6631_DRVBUS_OP_QUERY, NULL);
@@ -2606,7 +2672,7 @@ static VOID NTAPI EvtControlIoDeviceControl(WDFQUEUE Queue, WDFREQUEST Request,
 
       if (reqVbus) {
         (void)CallBtUsbDrvbus(c, MTK_BT6631_DRVBUS_OP_HIGH, NULL);
-        st = CallBatteryOtgIoctl(MTK_BAT_OTG_OP_ENABLE_5V, &batResp);
+        st = CallBatteryOtgIoctl(c, MTK_BAT_OTG_OP_ENABLE_5V, &batResp);
         if (!NT_SUCCESS(st)) {
           (void)CallBtUsbDrvbus(c, MTK_BT6631_DRVBUS_OP_LOW, NULL);
           c->OtgDenyReason = MTK_BAT_OTG_DENY_QUARANTINED;
@@ -2951,18 +3017,24 @@ static NTSTATUS NTAPI EvtDeviceD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE T
   PMTK_MUSB20_CTRL_CTX c = GetUsbCtrlCtx(Device);
   MTK_MUSB20_PENDING_COMP comps[MTK_MUSB20_MAX_INT_SLOTS * 2u];
   ULONG compCount = 0u, ci;
-  UNREFERENCED_PARAMETER(TargetState);
+  BOOLEAN isShutdown = (TargetState == WdfPowerDeviceD3Final) ? TRUE : FALSE;
 
+  /* Signal Running=0 and stop timers non-blocking BEFORE waiting for HwLock so any
+   * in-flight EvtTypecWorkItem exits immediately after its bounded IOCTL completes. */
+  InterlockedExchange((volatile LONG *)&c->Running, 0);
   if (c->ConsoleCallback) {
     (VOID)PoUnregisterPowerSettingCallback(c->ConsoleCallback);
     c->ConsoleCallback = NULL;
   }
+  if (c->TypecTimer)     WdfTimerStop(c->TypecTimer, FALSE);
+  if (c->TypecIdleTimer) WdfTimerStop(c->TypecIdleTimer, FALSE);
+  if (c->PollTimer)      WdfTimerStop(c->PollTimer, FALSE);
 
   WdfWaitLockAcquire(c->HwLock, NULL);
   c->Running = 0u;
-  c->ManualHostMode = 0u;
   SafeHostDisableLocked(c, comps, &compCount, MTK_MUSB20_MAX_INT_SLOTS * 2u);
-  if (c->Aw.detected) {
+  c->ManualHostMode = 0u;
+  if (c->Aw.detected && (!isShutdown || c->Aw.role != MTK_AW35615_ROLE_SINK)) {
     (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
   }
   WdfWaitLockRelease(c->HwLock);
@@ -2990,11 +3062,16 @@ static NTSTATUS NTAPI EvtDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Re
   ULONG compCount = 0u, ci;
   UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+  InterlockedExchange((volatile LONG *)&c->Running, 0);
+  if (c->TypecTimer)     WdfTimerStop(c->TypecTimer, FALSE);
+  if (c->TypecIdleTimer) WdfTimerStop(c->TypecIdleTimer, FALSE);
+  if (c->PollTimer)      WdfTimerStop(c->PollTimer, FALSE);
+
   WdfWaitLockAcquire(c->HwLock, NULL);
   c->Running = 0u;
-  c->ManualHostMode = 0u;
   SafeHostDisableLocked(c, comps, &compCount, MTK_MUSB20_MAX_INT_SLOTS * 2u);
-  if (c->Aw.detected) {
+  c->ManualHostMode = 0u;
+  if (c->Aw.detected && c->Aw.role != MTK_AW35615_ROLE_SINK) {
     (void)MtkAw35615EnterSinkRd(&c->AwIo, &c->Aw);
   }
   WdfWaitLockRelease(c->HwLock);

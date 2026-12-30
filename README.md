@@ -3,7 +3,7 @@
 Common **Windows 11 ARM64 kernel & user-mode driver source code** for the **MediaTek MT6789** ARM64 SoC, maintained as part of the **RennsProject SAN I** UEFI ecosystem.
 
 > **Hardware Validation & Portability Notice**
-> These common MT6789 Windows ARM64 drivers have been **tested on the itel VistaTab 30 Pro** running Windows 11 ARM64 (Build 26100) paired with [`MT6789_ACPI`](https://github.com/ahsanihlwn/MT6789_ACPI). Because individual MT6789 boards vary in GPIOs, PMIC/regulator wiring, display panels, camera sensors, and optional subsystems, **minor board-specific adjustments may be required** on other MediaTek MT6789 phones and tablets.
+> These common MT6789 Windows ARM64 drivers have been **tested on MediaTek MT6789 ARM64 reference hardware** running Windows 11 ARM64 (Build 26100) paired with [`MT6789_ACPI`](https://github.com/ahsanihlwn/MT6789_ACPI). Because individual MT6789 boards vary in GPIOs, PMIC/regulator wiring, display panels, camera sensors, and optional subsystems, **minor board-specific adjustments may be required** on other MediaTek MT6789 phones and tablets.
 
 ---
 

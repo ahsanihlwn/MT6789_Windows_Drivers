@@ -60,8 +60,8 @@ typedef struct _MALI_CAP_API {
 static bool LoadMaliControl(MALI_CAP_API *Api) {
   static const WCHAR *kPaths[] = {
     L"MaliControl.dll",
-    L"C:\\P13Stage\\MaliControl.dll",
-    L"C:\\P13Stage\\RMax\\MaliControl.dll",
+    L"C:\\Windows\\SAN_I\\Tools\\MaliControl.dll",
+    L"C:\\Program Files\\RennsProject\\RMax\\MaliControl.dll",
     L"C:\\Program Files\\RennsProject\\MaliControl.dll"
   };
   memset(Api, 0, sizeof(*Api));

@@ -139,13 +139,29 @@ static BOOLEAN AcquireBatRef(MT6366_PMIC_KEY_CLIENT *Client,
   return FALSE;
 }
 
+#define MT6366_PMIC_KEY_POOL_TAG   'K36P'
+#define MT6366_PMIC_KEY_TIMEOUT_MS 150UL
+
+static NTSTATUS NTAPI PmicKeyBoundedIoctlComplete(
+  PDEVICE_OBJECT DeviceObject,
+  PIRP Irp,
+  PVOID Context)
+{
+  UNREFERENCED_PARAMETER(DeviceObject);
+  UNREFERENCED_PARAMETER(Irp);
+  KeSetEvent((PKEVENT)Context, IO_NO_INCREMENT, FALSE);
+  return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
 BOOLEAN Mt6366PmicKeyClientReadTopStatus(MT6366_PMIC_KEY_CLIENT *Client, uint16_t *OutTopStatus) {
   MTK_BAT_PMIC_KEYS_RESP resp;
   PFILE_OBJECT file = NULL;
   PDEVICE_OBJECT dev = NULL;
   KEVENT ev;
-  IO_STATUS_BLOCK iosb;
   PIRP irp;
+  PIO_STACK_LOCATION sp;
+  PVOID sysBuf;
+  LARGE_INTEGER timeout;
   NTSTATUS st;
 
   if (!Client || !Client->Initialized || !OutTopStatus) return FALSE;
@@ -153,34 +169,80 @@ BOOLEAN Mt6366PmicKeyClientReadTopStatus(MT6366_PMIC_KEY_CLIENT *Client, uint16_
 
   if (KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
   if (!AcquireBatRef(Client, &file, &dev)) return FALSE;
+  if (!dev || dev->StackSize <= 0) {
+    ObDereferenceObject(file);
+    return FALSE;
+  }
 
-  RtlZeroMemory(&resp, sizeof(resp));
-  KeInitializeEvent(&ev, NotificationEvent, FALSE);
-
-  irp = IoBuildDeviceIoControlRequest(IOCTL_MTK_BAT_READ_PMIC_KEYS,
-                                      dev,
-                                      NULL, 0UL,
-                                      &resp, sizeof(resp),
-                                      FALSE,
-                                      &ev,
-                                      &iosb);
+  irp = IoAllocateIrp(dev->StackSize, FALSE);
   if (!irp) {
     ObDereferenceObject(file);
     return FALSE;
   }
 
+  sysBuf = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(resp), MT6366_PMIC_KEY_POOL_TAG);
+  if (!sysBuf) {
+    IoFreeIrp(irp);
+    ObDereferenceObject(file);
+    return FALSE;
+  }
+
+  RtlZeroMemory(&resp, sizeof(resp));
+  KeInitializeEvent(&ev, NotificationEvent, FALSE);
+
+  irp->AssociatedIrp.SystemBuffer = sysBuf;
+  irp->RequestorMode = KernelMode;
+  irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+  irp->IoStatus.Information = 0;
+
+  sp = IoGetNextIrpStackLocation(irp);
+  sp->MajorFunction = IRP_MJ_DEVICE_CONTROL;
+  sp->MinorFunction = 0;
+  sp->FileObject = file;
+  sp->Parameters.DeviceIoControl.IoControlCode = IOCTL_MTK_BAT_READ_PMIC_KEYS;
+  sp->Parameters.DeviceIoControl.InputBufferLength = 0UL;
+  sp->Parameters.DeviceIoControl.OutputBufferLength = sizeof(resp);
+  sp->Parameters.DeviceIoControl.Type3InputBuffer = NULL;
+
+  IoSetCompletionRoutine(irp, PmicKeyBoundedIoctlComplete, &ev, TRUE, TRUE, TRUE);
+
   st = IoCallDriver(dev, irp);
   if (st == STATUS_PENDING) {
-    KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
-    st = iosb.Status;
+    timeout.QuadPart = -(LONGLONG)MT6366_PMIC_KEY_TIMEOUT_MS * 10000LL;
+    st = KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, &timeout);
+    if (st == STATUS_TIMEOUT) {
+      /* Battery device may have entered D3Final with its power-managed queue stopped.
+       * Cancel cleanly and wait for completion before freeing IRP/buffer. */
+      (VOID)IoCancelIrp(irp);
+      (VOID)KeWaitForSingleObject(&ev, Executive, KernelMode, FALSE, NULL);
+      st = NT_SUCCESS(irp->IoStatus.Status) ? irp->IoStatus.Status : STATUS_IO_TIMEOUT;
+    } else {
+      st = irp->IoStatus.Status;
+    }
+  } else {
+    st = irp->IoStatus.Status;
   }
+
+  if (NT_SUCCESS(st)) {
+    ULONG copyLen = (irp->IoStatus.Information > 0 && irp->IoStatus.Information < sizeof(resp))
+                      ? (ULONG)irp->IoStatus.Information
+                      : (ULONG)sizeof(resp);
+    RtlCopyMemory(&resp, sysBuf, copyLen);
+  }
+
+  IoFreeIrp(irp);
+  ExFreePoolWithTag(sysBuf, MT6366_PMIC_KEY_POOL_TAG);
   ObDereferenceObject(file);
 
   if (!NT_SUCCESS(st) || resp.StatusOk == 0U) {
-    if (st == STATUS_DEVICE_REMOVED ||
-        st == STATUS_NO_SUCH_DEVICE ||
-        st == STATUS_INVALID_DEVICE_REQUEST ||
-        st == STATUS_FILE_CLOSED) {
+    if (st == STATUS_IO_TIMEOUT) {
+      ExAcquireFastMutex(&Client->Lock);
+      Client->BackoffTicks = MT6366_PMIC_RECONNECT_BACKOFF_TICKS;
+      ExReleaseFastMutex(&Client->Lock);
+    } else if (st == STATUS_DEVICE_REMOVED ||
+               st == STATUS_NO_SUCH_DEVICE ||
+               st == STATUS_INVALID_DEVICE_REQUEST ||
+               st == STATUS_FILE_CLOSED) {
       DisconnectInternal(Client, FALSE);
     }
     return FALSE;

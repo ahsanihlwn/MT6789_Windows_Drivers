@@ -8,7 +8,7 @@ Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
 CatalogFile = MtkVcodec.cat
-DriverVer   = 12/30/2026,0.1.0.6
+DriverVer   = 12/30/2026,0.1.0.7
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -50,8 +50,8 @@ KmdfLibraryVersion = 1.33
 
 [Strings]
 SPSVCINST_ASSOCSERVICE = 0x00000002
-ProviderName           = "SAN I P13001L"
-ManufacturerName       = "MediaTek (SAN I Port)"
+ProviderName           = "RennsProject"
+ManufacturerName       = "RennsProject"
 DiskName               = "MT6789 Hardware Video Codec Driver Disk"
 MtkVcodec.DeviceDesc   = "MediaTek MT6789 Hardware Video Codec (VDEC + VENC)"
 MtkVcodec.SVCDESC      = "MediaTek MT6789 Hardware Video Codec Service"
