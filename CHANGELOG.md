@@ -2,6 +2,13 @@
 
 All notable changes to the **MT6789_Windows_Drivers** common MediaTek MT6789 Windows 11 ARM64 driver collection are documented in this file.
 
+## [2026-12-30] - Display Backlight Sleep & Power-Off Fix (`MT6789_DISP_PWM_Buttons` `0.1.0.14`)
+
+- **`MT6789_DISP_PWM_Buttons` (`Driver.c`, `MtkDispPwm.inf`, `0.1.0.14`):**
+  - Prevented the panel backlight from re-igniting after pressing Power once or entering Modern Standby (`S0ix`) when brightness updates arrive while the display is OFF (including WDDM `0% -> 2%` clamped requests), preserving the user's pre-sleep brightness for wake.
+  - Blocked WDDM display power-ON transitions while Windows console display state is explicitly OFF, and immediately snapped `DISP_PWM0` to OFF in `MtkDispD0Exit` if a fade-to-OFF ramp is interrupted during low-power entry.
+  - Live-verified on physical MediaTek MT6789 hardware running Windows 11 ARM64 (Build 26100).
+
 ## [2026-12-30] - Warm-Reboot Shutdown Deadlock Fix & Plain-MT6789 Packaging Cleanup
 
 - **`MT6789_MUSB20_Host` (`Driver.c`, `MtkMusb20Host.inf`, `0.1.0.22`):**

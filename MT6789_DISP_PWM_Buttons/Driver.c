@@ -445,7 +445,21 @@ static NTSTATUS TransitionDisplayPower(MTK_DISP_CONTEXT *c,
   }
 
   WdfWaitLockAcquire(c->StateLock, NULL);
-  /* A brightness request can run while the pre-transition hook is active. */
+  /* A brightness request can run while the pre-transition hook is active.
+   * Never allow WDDM visibility/power calls to re-ignite the backlight while
+   * Windows console display state is explicitly OFF. */
+  if (CallerTag == MTK_DISP_CALLER_MALI_WDDM &&
+      TargetState != MTK_DISP_POWER_OFF &&
+      c->FollowConsoleDisplayState != 0U &&
+      c->ConsoleDisplayState == MTK_DISP_POWER_OFF) {
+    c->LastCallerTag = CallerTag;
+    c->LastTransitionStatus = STATUS_SUCCESS;
+    WdfWaitLockRelease(c->StateLock);
+    if (haveGpu) {
+      ReleaseGpuCallbacks(c);
+    }
+    return STATUS_SUCCESS;
+  }
   effectiveState = c->ScanoutState == MTK_DISP_SCANOUT_UNAVAILABLE ? MTK_DISP_POWER_OFF : TargetState;
   pwmRes = ApplyOrStartRampLocked(c,
                                   effectiveState,
@@ -490,21 +504,45 @@ static NTSTATUS TransitionBrightness(MTK_DISP_CONTEXT *c,
     return STATUS_DEVICE_NOT_READY;
   }
 
-  if (c->ScanoutState == MTK_DISP_SCANOUT_UNMANAGED) {
-    targetState = c->Pwm.PowerState == MTK_DISP_POWER_DIM ? MTK_DISP_POWER_DIM : MTK_DISP_POWER_ON;
-  } else {
-    targetState = c->ScanoutState == MTK_DISP_SCANOUT_UNAVAILABLE ?
-        MTK_DISP_POWER_OFF : c->RequestedPowerState;
-  }
+  {
+    BOOLEAN displayIsOff =
+        (c->ScanoutState == MTK_DISP_SCANOUT_UNAVAILABLE) ||
+        (c->RequestedPowerState == MTK_DISP_POWER_OFF) ||
+        (c->Pwm.PowerState == MTK_DISP_POWER_OFF) ||
+        (c->FollowConsoleDisplayState != 0U && c->ConsoleDisplayState == MTK_DISP_POWER_OFF);
+    uint32_t effectivePermille = LevelPermille;
 
-  pwmRes = ApplyOrStartRampLocked(c,
-                                  targetState,
-                                  LevelPermille,
-                                  Flags,
-                                  c->ScanoutState == MTK_DISP_SCANOUT_UNAVAILABLE);
-  st = PwmResultToNtStatus(pwmRes);
-  if (NT_SUCCESS(st) && LevelPermille != 0U && c->ScanoutState == MTK_DISP_SCANOUT_UNMANAGED) {
-    c->RequestedPowerState = targetState;
+    if (displayIsOff) {
+      /* Never wake or re-ignite the physical backlight on a brightness update
+       * while the display is OFF or fading to OFF (e.g. monitor.sys D3 / Energy
+       * Saver sync). Also preserve the user's pre-sleep brightness if WDDM
+       * clamped a 0% power-down brightness request up to 2% (20 permille). */
+      targetState = MTK_DISP_POWER_OFF;
+      if (CallerTag == MTK_DISP_CALLER_MALI_WDDM &&
+          effectivePermille <= 20U &&
+          c->Pwm.BrightnessPermille > 20U) {
+        effectivePermille = c->Pwm.BrightnessPermille;
+      }
+    } else if (c->ScanoutState == MTK_DISP_SCANOUT_UNMANAGED) {
+      targetState = (c->RequestedPowerState == MTK_DISP_POWER_DIM ||
+                     c->Pwm.PowerState == MTK_DISP_POWER_DIM)
+                        ? MTK_DISP_POWER_DIM
+                        : MTK_DISP_POWER_ON;
+    } else {
+      targetState = c->RequestedPowerState;
+    }
+
+    pwmRes = ApplyOrStartRampLocked(c,
+                                    targetState,
+                                    effectivePermille,
+                                    Flags,
+                                    c->ScanoutState == MTK_DISP_SCANOUT_UNAVAILABLE);
+    st = PwmResultToNtStatus(pwmRes);
+    if (NT_SUCCESS(st) && LevelPermille != 0U &&
+        !displayIsOff &&
+        c->ScanoutState == MTK_DISP_SCANOUT_UNMANAGED) {
+      c->RequestedPowerState = targetState;
+    }
   }
   c->LastCallerTag = CallerTag;
   c->LastTransitionStatus = st;
@@ -1405,8 +1443,9 @@ NTSTATUS MtkDispD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState) {
     Mt6366PmicKeyClientClose(&c->PmicClient);
   }
 
-  /* A temporary low-power transition must keep the current PWM state.
-   * Lighting the firmware scanout here can reveal it during display wake.
+  /* A temporary low-power transition must keep the current PWM state, EXCEPT
+   * if a fade-to-OFF ramp was still active when D0Exit stopped RampTimer:
+   * finish snapping PWM to OFF so the backlight cannot stay lit in low power.
    * Restore the boot baseline when Windows is releasing the device. */
   if (TargetState == WdfPowerDeviceD3Final) {
     WdfWaitLockAcquire(c->StateLock, NULL);
@@ -1418,6 +1457,16 @@ NTSTATUS MtkDispD0Exit(WDFDEVICE Device, WDF_POWER_DEVICE_STATE TargetState) {
                               c->DimPercent, c->MinDutyRaw, 0);
       }
       c->LastCallerTag = MTK_DISP_CALLER_SAFETY_EXIT;
+    }
+    WdfWaitLockRelease(c->StateLock);
+  } else {
+    WdfWaitLockAcquire(c->StateLock, NULL);
+    if (c->Pwm.Initialized &&
+        (c->RequestedPowerState == MTK_DISP_POWER_OFF ||
+         (c->FollowConsoleDisplayState != 0U && c->ConsoleDisplayState == MTK_DISP_POWER_OFF)) &&
+        (c->Pwm.EffectiveDutyRaw != 0U || (c->Pwm.LastEn & MTK_DISP_PWM_EN_MASK) != 0U)) {
+      (VOID)MtkDispPwmApply(&c->Pwm, MTK_DISP_POWER_OFF, c->Pwm.BrightnessPermille,
+                            c->DimPercent, c->MinDutyRaw, 0);
     }
     WdfWaitLockRelease(c->StateLock);
   }

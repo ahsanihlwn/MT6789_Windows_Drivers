@@ -6,7 +6,7 @@ Signature   = "$WINDOWS NT$"
 Class       = HIDClass
 ClassGuid   = {745A17A0-74D3-11D0-B6FE-00A0C90F57DA}
 Provider    = %Provider%
-DriverVer   = 12/29/2026,0.1.0.13
+DriverVer   = 12/30/2026,0.1.0.14
 CatalogFile = MtkDispPwm.cat
 PnpLockdown = 1
 
