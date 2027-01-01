@@ -24,7 +24,7 @@ Common **Windows 11 ARM64 kernel & user-mode driver source code** for the **Medi
 | `MT6789_LVTS_Thermal/` | On-die MT6789 LVTS thermal sensor | `ACPI\SANI0063` | `MtkLvtsThermal.inf` |
 | `MT6789_DISP_PWM_Buttons/` | Display PWM backlight & hardware button driver | `ACPI\SANI000B` | `MtkDispPwm.inf` |
 | `MT6789_MUSB20_Host/` | MediaTek MUSB 2.0 USB Host / OTG driver | `ACPI\SANI000A` | `MtkMusb20Host.inf` |
-| [`ARM_Mali-G57_MC2/`](https://github.com/ahsanihlwn/mt6789-mali-winarm64) *(external repo)* | Native ARM Mali-G57 MC2 WDDM 2.9, Full Native Direct3D 9/9Ex/10/11 & D3D12 (non-DXVK), Direct Native ARM64 OpenGL/EGL/GLES 3.2 & OpenCL 3.0, and Native Vulkan 1.3 GPU driver — maintained separately at [ahsanihlwn/mt6789-mali-winarm64](https://github.com/ahsanihlwn/mt6789-mali-winarm64) | `ACPI\SANI0004`, `ACPI\SANI0062` | *(see dedicated Mali repo)* |
+| [`ARM_Mali-G57_MC2/`](https://github.com/ahsanihlwn/mt6789-mali-winarm64) *(external repo)* | Native ARM Mali-G57 MC2 WDDM 2.9, Full Native Direct3D 9/9Ex/10/11 (D3D12 in progress, non-DXVK), Direct Native ARM64 OpenGL/EGL/GLES 3.2 & OpenCL 3.0, and Native Vulkan 1.3 GPU driver — maintained separately at [ahsanihlwn/mt6789-mali-winarm64](https://github.com/ahsanihlwn/mt6789-mali-winarm64) | `ACPI\SANI0004`, `ACPI\SANI0062` | *(see dedicated Mali repo)* |
 | `RennsProtocol_Display/` | Virtual display protocol & capture helper driver | `Root\` | `RennsDisplay.inf` |
 | `MT6789_JpgEnc/` | MediaTek hardware JPEG encoder support | `ACPI\SANI000F` | *(source module)* |
 | `MT6789_Vcodec/` | MediaTek MT6789 Hardware Video Codec (`VDEC` + `VENC`, KMDF 1.33 + Zero-CRT H.264 Media Foundation MFT) | `ACPI\SANI0010` | `MtkVcodec.inf` |
