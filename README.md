@@ -39,7 +39,7 @@ Common **Windows 11 ARM64 kernel & user-mode driver source code** for the **Medi
 
 1. **Install Build Tools:** Windows 10/11 SDK + Windows Driver Kit (**WDK**, ARM64 KMDF 1.33 / WDM) + Visual Studio Build Tools with LLVM/Clang ARM64 (and Rust `aarch64-pc-windows-msvc` if building Rust components).
 2. **Pair with Matching ACPI Tables:** Compile and include the corresponding tables from [ahsanihlwn/MT6789_ACPI](https://github.com/ahsanihlwn/MT6789_ACPI) in your `SAN_UEFI` Device Tree.
-3. **Test-Sign Locally:** Generate `.cat` files (`inf2cat.exe /os:10_VB_ARM64`) and test-sign every `.sys` and `.cat` with your own local `.pfx` certificate (never commit `.pfx` to Git). See [Packaging & Signing Drivers](https://ahsanihlwn.github.io/SAN_UEFI_Utility/04-acpi-and-drivers/winpe-driver-manifest.html).
+3. **Test-Sign Locally:** Generate `.cat` files (`inf2cat.exe /os:10_GE_ARM64` for Windows 11 24H2 ARM64, or `10_VB_ARM64` for older builds) and test-sign every `.sys` and `.cat` with your own local `.pfx` certificate (never commit `.pfx` to Git). See [Packaging & Signing Drivers](https://ahsanihlwn.github.io/SAN_UEFI_Utility/04-acpi-and-drivers/winpe-driver-manifest.html).
 4. **Deploy Cleanly with `SAN_I_Tools`:** Point [ahsanihlwn/SAN_I_Tools](https://github.com/ahsanihlwn/SAN_I_Tools) (`--drivers-dir`) at your compiled & test-signed driver output folder to audit signatures, inject drivers via `DISM`, and apply Target-Only Test Mode automatically.
 
 ---
